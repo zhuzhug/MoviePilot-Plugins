@@ -26,17 +26,30 @@
 | 参数 | 说明 |
 | --- | --- |
 | `enabled` | 启用插件 |
-| `exclude_dirs` | 排除目录列表（断链/硬链/重复/空目录扫描生效） |
 | `dup_only_video` | 重复检测仅限视频类（默认开启） |
-| `protect_name_keywords` | 保护作品名称（`\|` 分隔，不区分大小写） |
-| `orphan_scan_enabled` | 启用孤儿 strm 扫描 |
-| `orphan_scan_source_dirs` | 孤儿扫描的源目录（用于父目录名比对） |
-| `orphan_scan_keep_disks` | 孤儿扫描保留的网盘名关键词 |
-| `untransfer_scan_enabled` | 启用下载目录未整理资源扫描 |
-| `untransfer_exclude_dirs` | 未整理扫描排除目录 |
-| `untransfer_exclude_keywords` | 未整理扫描排除关键词 |
 | `delete_to_trash` | 删除走回收站（默认开启，可恢复） |
-| `reserved_keywords` | 额外保留关键词（`\|` 分隔） |
+| `linked_cleanup` | 联动删除（关闭后只删文件本体） |
+| `exclude_dirs` | **全局保护目录**（所有扫描都不包含这些地址下的内容） |
+| `protect_name_keywords` | **全局保护名称**（`\|` 分隔，命中名称的资源所有分类都不扫描/不删除） |
+| `reserved_keywords` | 额外保留关键词（`\|` 分隔，路径任一层命中即豁免） |
+| `orphan_scan_enabled` | 启用孤儿 strm 扫描 |
+| `untransfer_scan_enabled` | 启用下载目录未整理资源扫描 |
+| `scan_library_entity` | 启用媒体库实体文件扫描 |
+| `scan_download_dup` | 启用下载库冗余扫描 |
+| `scan_zero_byte` | 启用零字节文件扫描 |
+| `scan_orphan_media_dir` | 启用孤儿媒体目录扫描 |
+| `orphan_scan_source_dirs` | 孤儿扫描的源目录（高级） |
+| `orphan_scan_keep_disks` | 孤儿扫描保留的网盘名关键词（高级） |
+| `scan_emby_watched` | 启用 Emby 观看联动扫描 |
+| `emby_server_name` | 要扫描的 Emby 服务器（下拉选择） |
+| `emby_watched_only` | 只看已看（关闭=按入库天数筛选未看） |
+| `emby_days_unwatched` | 未看天数阈值（默认 180 天） |
+| `emby_include_movie` | 包含电影 |
+| `emby_include_tv` | 包含剧集 |
+| `emby_delete_item` | 删除时同步删除 Emby 媒体库条目 |
+
+> 说明：旧版本按分类分散的「未整理资源排除目录」「未整理资源排除关键词」已合并进全局的
+> `exclude_dirs` 与 `protect_name_keywords`，一处配置全局生效；旧配置会自动迁移。
 
 ## 使用建议
 
