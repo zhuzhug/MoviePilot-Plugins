@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.16.2"
+    plugin_version = "1.17.0"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -210,6 +210,7 @@ class MediaGarbageCleaner(_PluginBase):
             {"path": "/select_clear", "endpoint": self._select_clear, "methods": ["GET"], "summary": "清空所有选中", "auth": "bear"},
             {"path": "/filter_category", "endpoint": self._filter_category, "methods": ["GET"], "summary": "切换分类视图（只看某一类/恢复全部）", "auth": "bear"},
             {"path": "/filter_emby", "endpoint": self._filter_emby, "methods": ["GET"], "summary": "切换 Emby 筛选（已看/久不看/电影/剧集/路径）", "auth": "bear"},
+            {"path": "/toggle_group", "endpoint": self._toggle_group, "methods": ["GET"], "summary": "整组勾选/取消", "auth": "bear"},
             {"path": "/select_category", "endpoint": self._select_category, "methods": ["GET"], "summary": "按分类全选/反选可见项目", "auth": "bear"},
             {"path": "/batch_delete_selected", "endpoint": self._batch_delete_selected, "methods": ["POST"], "summary": "删除已选中的项目", "auth": "bear"},
             {"path": "/request_delete", "endpoint": self._request_delete, "methods": ["GET"], "summary": "发起删除请求（可一次确认直接执行）", "auth": "bear"},
@@ -713,7 +714,7 @@ class MediaGarbageCleaner(_PluginBase):
     @staticmethod
     def _item_row(key: str, title: str, subtitle: str, is_selected: bool,
                   toggle_api: str, delete_api: str, delete_params: dict,
-                  image: str = "") -> dict:
+                  image: str = "", title_attr: str = "") -> dict:
         """圆角描边列表行，选中态强对比高亮（深浅主题均明显）。
 
         参考辅种查看 v0.5.13 的教训：Vuetify VBtn 的 ``variant="text"`` + 图标色相近时
@@ -747,9 +748,13 @@ class MediaGarbageCleaner(_PluginBase):
             },
             "events": {"click": {"api": toggle_api, "method": "post", "params": {"key": key}}},
         }
+        title_props: Dict[str, Any] = {"class": title_class, "style": title_style}
+        # 标题被中间省略时，用原生 title 属性挂完整路径，悬停即可查看
+        if title_attr and title_attr != title:
+            title_props["title"] = title_attr
         title_block = {
             "component": "VListItemTitle",
-            "props": {"class": title_class, "style": title_style},
+            "props": title_props,
             "text": title,
         }
         if subtitle:
@@ -787,45 +792,99 @@ class MediaGarbageCleaner(_PluginBase):
             "content": row_content,
         }
 
+    @staticmethod
+    def _group_display_title(parent: str) -> str:
+        """由父目录绝对路径生成可读的组标题（取末 1~2 段，避免整条长路径）。
+
+        例如 /media/tv/日番/无职转生 (2021)/Season 3 → 「无职转生 (2021)/Season 3」
+        只有一段时直接用该段；为空时回退原值。
+        """
+        parts = [p for p in str(parent or "").strip("/").split("/") if p]
+        if not parts:
+            return str(parent or "")
+        if len(parts) >= 2:
+            return f"{parts[-2]}/{parts[-1]}"
+        return parts[-1]
+
     def _grouped_rows(self, items: List[Dict[str, Any]], prefix: str, selected: dict,
                       toggle_api: str, delete_api: str, path_key: str = "path",
                       title_key: str = "path", subtitle_fn=None, delete_type: str = "",
-                      max_groups: int = 50) -> List[dict]:
+                      max_groups: int = 50, toggle_group_api: str = "") -> List[dict]:
         """按父目录分组渲染垃圾项：同目录的多个文件合并为可展开折叠面板。
 
-        默认折叠只显示第一个文件名 + 数量，展开后列出全部文件。
+        关键约定（与「全选/反选」「删除定位」强绑定的不变式）：
+        子项 key 统一为 ``{prefix}:{原始下标}``，原始下标指向该分类未分组列表
+        中的位置。这样渲染、`_visible_keys`、`_item_by_index` 三方使用同一套
+        下标，界面勾选与最终删除的条目必然一致，不会出现"勾了没打勾"或"删错项"。
+
+        组标题改为「作品目录名 + 父路径（中间省略）」+ 数量/体积，
+        并在标题右侧提供整组勾选，解决折叠状态下看不到任何勾选控件的问题。
         """
-        groups: Dict[str, List[Dict[str, Any]]] = {}
-        for item in items:
+        # 整组勾选接口：默认取 get_page 中注入的地址，调用方可显式覆盖
+        toggle_group_api = toggle_group_api or getattr(self, "_toggle_group_api", "")
+        # 只渲染前 100 条，与 _visible_keys 的可选范围保持一致
+        limited = list(enumerate(items))[:100]
+        groups: Dict[str, List[tuple]] = {}
+        for flat_idx, item in limited:
             path = item.get(path_key, "")
             parent = os.path.dirname(path) or path
-            groups.setdefault(parent, []).append(item)
+            groups.setdefault(parent, []).append((flat_idx, item))
 
         panels = []
-        idx = 0
-        for parent, group_items in list(groups.items())[:max_groups]:
-            first = group_items[0]
-            display_path = first.get(title_key, "")
-            if len(display_path) > 80:
-                display_path = "…" + display_path[-77:]
-            count = len(group_items)
-            if count > 1:
-                panel_title = f"{display_path}（+{count - 1}）"
-            else:
-                panel_title = display_path
-            sub = subtitle_fn(first, count) if subtitle_fn else ""
+        for parent, group_pairs in list(groups.items())[:max_groups]:
+            first = group_pairs[0][1]
+            count = len(group_pairs)
+            child_idxs = [fi for fi, _ in group_pairs]
+            all_selected = bool(child_idxs) and all(f"{prefix}:{fi}" in selected for fi in child_idxs)
+
+            # 组标题：可读目录名 + 中间省略的父路径 + 数量/体积
+            title_text = self._group_display_title(parent)
+            sub_path = self._ellipsize_middle(parent, 64)
+            total_size = 0
+            for _, child in group_pairs:
+                try:
+                    total_size += int(child.get("size") or 0)
+                except (TypeError, ValueError):
+                    pass
+
+            title_content: List[dict] = [
+                {"component": "span", "props": {"class": "text-body-2 font-weight-medium"}, "text": title_text},
+                {"component": "VSpacer"},
+                {"component": "VChip", "props": {"size": "x-small", "variant": "tonal"}, "text": f"{count} 项"},
+            ]
+            if total_size > 0:
+                title_content.append({"component": "VChip", "props": {
+                    "size": "x-small", "variant": "tonal", "color": "teal", "class": "ml-1",
+                }, "text": self._format_size(total_size)})
+            # 整组勾选：全部已选 → 点击取消；否则点击全选
+            if toggle_group_api:
+                title_content.append({
+                    "component": "VBtn",
+                    "props": {
+                        "icon": "mdi-checkbox-marked" if all_selected else "mdi-checkbox-blank-outline",
+                        "size": "x-small",
+                        "variant": "flat" if all_selected else "outlined",
+                        "color": "success" if all_selected else "grey-darken-1",
+                        "class": "ma-0 pa-0 ml-2",
+                        "title": "整组勾选/取消",
+                    },
+                    "events": {"click": {"api": toggle_group_api, "method": "get",
+                                         "params": {"category": prefix,
+                                                    "idxs": ",".join(str(i) for i in child_idxs)}}},
+                })
 
             # 展开后的子项列表
             child_rows = []
-            for j, child in enumerate(group_items):
-                child_key = f"{prefix}:{idx}:{j}"
+            for flat_idx, child in group_pairs:
+                child_key = f"{prefix}:{flat_idx}"
                 child_path = child.get(path_key, "")
-                child_display = child_path if len(child_path) <= 80 else "…" + child_path[-77:]
+                child_display = self._ellipsize_middle(child_path, 64)
                 child_sub = subtitle_fn(child, 1) if subtitle_fn else ""
                 child_rows.append(self._item_row(
                     key=child_key, title=child_display, subtitle=child_sub,
                     is_selected=child_key in selected, toggle_api=toggle_api,
                     delete_api=delete_api, delete_params={"type": delete_type, "path": child_path},
+                    title_attr=child_path if child_display != child_path else "",
                 ))
 
             panels.append({
@@ -836,20 +895,24 @@ class MediaGarbageCleaner(_PluginBase):
                     "content": [{
                         "component": "VExpansionPanelTitle",
                         "content": [
-                            {"component": "span", "props": {"class": "text-caption", "style": "font-family: monospace; word-break: break-all;"}, "text": panel_title},
-                            {"component": "VSpacer"},
-                            {"component": "VChip", "props": {"size": "x-small", "variant": "tonal"}, "text": str(count)},
+                            {"component": "div", "props": {"class": "d-flex align-center flex-grow-1 min-width-0"}, "content": title_content},
                         ],
                     }, {
                         "component": "VExpansionPanelText",
-                        "content": child_rows,
+                        "content": [
+                            {"component": "div", "props": {
+                                "class": "text-caption text-medium-emphasis mb-1",
+                                "style": "word-break: break-all;",
+                                **({"title": parent} if sub_path != parent else {}),
+                            }, "text": sub_path},
+                            *child_rows,
+                        ],
                     }],
                 }],
             })
-            idx += 1
         return panels
 
-    def _orphan_media_dir_rows(self, items, selected, toggle_api, delete_api, max_groups=50):
+    def _orphan_media_dir_rows(self, items, selected, toggle_api, delete_api, max_groups=100):
         """孤儿媒体目录专用渲染：每个目录一个可展开面板。
 
         与普通 _grouped_rows 的差异：孤儿媒体目录本身就是一个"目录项"，
@@ -1233,6 +1296,8 @@ class MediaGarbageCleaner(_PluginBase):
         select_clear_api = f"plugin/MediaGarbageCleaner/select_clear?token={api_token}"
         batch_delete_api = f"plugin/MediaGarbageCleaner/batch_delete_selected?token={api_token}"
         refresh_api = f"plugin/MediaGarbageCleaner/refresh?token={api_token}"
+        # 整组勾选：_grouped_rows 内部读取该地址，避免每处调用都传参
+        self._toggle_group_api = f"plugin/MediaGarbageCleaner/toggle_group?token={api_token}"
         # 一次确认删除：点击即执行，严谨性由删除前的实时校验保证
         request_selected_api = f"plugin/MediaGarbageCleaner/request_delete?mode=selected&immediate=1&token={api_token}"
         request_all_api = f"plugin/MediaGarbageCleaner/request_delete?mode=all&immediate=1&token={api_token}"
@@ -3816,6 +3881,36 @@ class MediaGarbageCleaner(_PluginBase):
         f = self._emby_filter or {}
         return bool(f.get("emby_status") or f.get("emby_type") or f.get("emby_path"))
 
+    def _toggle_group(self, category: str = "", idxs: str = "") -> dict:
+        """整组勾选/取消：按分类 + 逗号分隔的原始下标批量切换选中状态。
+
+        与「全选/反选」的区别：只作用于页面上某个折叠组内的子项，
+        且组内全部已选时再点即整组取消，符合折叠面板的直觉操作。
+        """
+        cat = str(category or "").strip().lower()
+        if cat not in ("b", "h", "d", "e", "f", "s", "u", "l", "r", "z", "o"):
+            return {"success": False, "message": "无效的分类"}
+        parsed: List[int] = []
+        for piece in str(idxs or "").split(","):
+            piece = piece.strip()
+            if not piece:
+                continue
+            try:
+                parsed.append(int(piece))
+            except ValueError:
+                continue
+        if not parsed:
+            return {"success": False, "message": "缺少分组下标"}
+        keys = [f"{cat}:{i}" for i in parsed]
+        if all(k in (self._selected or {}) for k in keys):
+            for k in keys:
+                self._selected.pop(k, None)
+        else:
+            self._selected = self._selected or {}
+            for k in keys:
+                self._selected[k] = cat
+        return {"success": True, "selected": len(self._selected)}
+
     def _filter_emby(self, key: str = "", value: str = "") -> dict:
         """切换 Emby 筛选：status / type / path；再次点击同值即取消。
 
@@ -3849,10 +3944,12 @@ class MediaGarbageCleaner(_PluginBase):
     def _select_category(self, category: str = None, mode: str = "all") -> dict:
         """按分类全选/反选当前可见项目（每类独立，不互相干扰）。
 
-        category: b(断链软链) / h(硬链) / e(空目录) / f(失败记录)
+        category: b(断链) / h(硬链) / d(重复) / e(空目录) / f(失败记录) / s(孤儿strm)
+                  / u(未整理) / l(库内实体) / r(下载库冗余) / z(零字节) / o(孤儿目录) / w(Emby)
         mode: all(全选) / invert(反选)
         """
-        if category not in ("b", "h", "e", "f", "s", "u", "l", "r", "z", "o", "w"):
+        # 白名单必须与 _CATEGORY_PREFIXES 完全一致，否则该类「全选」会被判为无效分类
+        if category not in self._CATEGORY_PREFIXES:
             return {"success": False, "message": "无效的分类"}
         keys = self._visible_keys(category)
         if mode == "invert":
