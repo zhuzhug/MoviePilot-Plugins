@@ -12,6 +12,7 @@ import shutil
 import hashlib
 import urllib.parse
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,6 +20,7 @@ from app.core.config import settings
 from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas import NotificationType
+from app.utils.http import RequestUtils
 
 # 路径保留标记：任一层目录名命中即视为「勿删」，扫描阶段不出候选、删除阶段强制拒绝。
 # 用于保种目录、用户上传区、用户自建区等不应参与清理的位置。
@@ -34,10 +36,9 @@ class MediaGarbageCleaner(_PluginBase):
     """资源清理插件（原名：媒体垃圾扫描）。"""
 
     plugin_name = "资源清理"
-    plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理。"
+    plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.13.11"
-    plugin_label = "媒体整理"
+    plugin_version = "1.15.0"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -60,11 +61,19 @@ class MediaGarbageCleaner(_PluginBase):
     _scan_download_dup: bool = False  # 下载目录冗余扫描（媒体库已有实体副本的下载源，删源不会丢内容）
     _scan_zero_byte: bool = False  # 零字节文件扫描（空文件，下载中断或未完成的残留）
     _scan_orphan_media_dir: bool = False  # 孤儿媒体目录扫描（媒体库里只有刮削元数据、无任何视频的目录）
+    _scan_emby_watched: bool = False  # Emby 观看联动扫描（已看/入库久不看资源）
+    _emby_server_name: str = ""  # 要扫描的媒体服务器名称
+    _emby_watched_only: bool = True  # 只看已看（False=按入库天数筛选未看）
+    _emby_days_unwatched: int = 180  # 未看天数阈值（入库超过该天数未看即候选）
+    _emby_include_movie: bool = True  # 包含电影
+    _emby_include_tv: bool = True  # 包含剧集
+    _emby_delete_item: bool = True  # 删除时同步删除 Emby 媒体库条目
     _scan_results: Dict[str, Any] = {}
     _media_files_cache: Optional[Tuple[List[str], List[str], List[str]]] = None  # 媒体文件遍历缓存
     _selected: Dict[str, str] = {}  # 已选中的项目 key -> 标识符
     _delete_item_confirmed: bool = False  # 单条删除确认令牌（一次性）
     _linked_cleanup: bool = True  # 联动删除开关：删除时同步清理刮削残留/转移记录/发送删除事件/清空目录
+    _last_notice: Optional[Dict[str, Any]] = None  # 最近一次删除结果提示（页面顶部可见提示条）
 
     def init_plugin(self, config: dict = None) -> None:
         """根据插件配置初始化运行状态。"""
@@ -75,6 +84,7 @@ class MediaGarbageCleaner(_PluginBase):
         self._selected = {}
         self._pending_delete = None
         self._delete_item_confirmed = False
+        self._last_notice = self.get_data("last_notice") or None
         self._untransfer_scan_enabled = False
         self._untransfer_exclude_dirs = []
         self._untransfer_exclude_keywords = ""
@@ -82,6 +92,13 @@ class MediaGarbageCleaner(_PluginBase):
         self._scan_download_dup = False
         self._scan_zero_byte = False
         self._scan_orphan_media_dir = False
+        self._scan_emby_watched = False
+        self._emby_server_name = ""
+        self._emby_watched_only = True
+        self._emby_days_unwatched = 180
+        self._emby_include_movie = True
+        self._emby_include_tv = True
+        self._emby_delete_item = True
         self._reserved_keywords = []
         self._delete_mode = _DELETE_MODE_DELETE
         self._orphan_scan_enabled = False
@@ -91,13 +108,31 @@ class MediaGarbageCleaner(_PluginBase):
             return
         self._enabled = bool(config.get("enabled"))
         self._untransfer_scan_enabled = bool(config.get("untransfer_scan_enabled", False))
-        self._untransfer_exclude_dirs = self._normalize_path_list(config.get("untransfer_exclude_dirs") or [])
-        self._untransfer_exclude_keywords = str(config.get("untransfer_exclude_keywords") or "")
+        # 全局排除目录：旧的「未整理资源排除目录」已合并到此项，一处配置全局生效。
+        excluded = self._normalize_path_list(config.get("exclude_dirs") or [])
+        for _old in self._normalize_path_list(config.get("untransfer_exclude_dirs") or []):
+            if _old not in excluded:
+                excluded.append(_old)
+        self._exclude_dirs = excluded
+        # 兼容字段：全部扫描统一走 _exclude_dirs，这里保持为空避免双重过滤
+        self._untransfer_exclude_dirs = []
+        self._untransfer_exclude_keywords = ""
         # 一一对应类扫描：这些分类是"信息+可删项"，用于判断下载目录与媒体库是否严格对应
         self._scan_library_entity = bool(config.get("scan_library_entity", False))
         self._scan_download_dup = bool(config.get("scan_download_dup", False))
         self._scan_zero_byte = bool(config.get("scan_zero_byte", False))
         self._scan_orphan_media_dir = bool(config.get("scan_orphan_media_dir", False))
+        # Emby 观看联动扫描配置
+        self._scan_emby_watched = bool(config.get("scan_emby_watched", False))
+        self._emby_server_name = str(config.get("emby_server_name") or "")
+        self._emby_watched_only = bool(config.get("emby_watched_only", True))
+        try:
+            self._emby_days_unwatched = int(config.get("emby_days_unwatched") or 180)
+        except (TypeError, ValueError):
+            self._emby_days_unwatched = 180
+        self._emby_include_movie = bool(config.get("emby_include_movie", True))
+        self._emby_include_tv = bool(config.get("emby_include_tv", True))
+        self._emby_delete_item = bool(config.get("emby_delete_item", True))
         # 路径保留关键词：路径任一层命中即永久豁免（扫描与删除都不再触碰）
         rk_raw = config.get("reserved_keywords") or ""
         if isinstance(rk_raw, str):
@@ -117,9 +152,8 @@ class MediaGarbageCleaner(_PluginBase):
                 self._delete_mode = _DELETE_MODE_DELETE
                 logger.warning("未检测到 send2trash，回收站删除不可用，已回退为直接删除；"
                                "请执行 pip install send2trash 启用可恢复删除")
-        exclude = config.get("exclude_dirs") or []
-        self._exclude_dirs = self._normalize_path_list(exclude)
-        # 名称保护名单：喜欢的电影/剧集按名称关键词保护，命中名称的不扫描/不展示/不删
+        # 全局保护名称：旧的「未整理资源排除关键词」已合并到此项，一处配置全局生效。
+        # 命中名称的资源在任何分类都不会被扫描/展示/删除。
         pk_raw = config.get("protect_name_keywords") or ""
         if isinstance(pk_raw, str):
             self._protect_name_keywords = [
@@ -129,6 +163,12 @@ class MediaGarbageCleaner(_PluginBase):
             self._protect_name_keywords = [str(k).strip().lower() for k in pk_raw if str(k).strip()]
         else:
             self._protect_name_keywords = []
+        _old_kw = config.get("untransfer_exclude_keywords") or ""
+        for _kw in ([k.strip().lower() for k in _old_kw.split("|") if k.strip()]
+                    if isinstance(_old_kw, str) else
+                    [str(k).strip().lower() for k in _old_kw if str(k).strip()]):
+            if _kw and _kw not in self._protect_name_keywords:
+                self._protect_name_keywords.append(_kw)
         # 重复检测范围：默认只扫视频类资源（占空间），设为 False 则覆盖所有类型
         self._dup_only_video = bool(config.get("dup_only_video", True))
         try:
@@ -175,82 +215,149 @@ class MediaGarbageCleaner(_PluginBase):
         ]
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
-        """返回插件配置表单与默认配置。"""
+        """返回插件配置表单与默认配置。
+
+        表单按「全局保护 / 扫描开关 / 媒体服务器联动」三组折叠展示：
+        保护类配置各只有一处（排除目录、保护名称、保留关键词），全局生效，
+        不再按扫描分类重复配置。
+        """
         return [
             {
                 "component": "VForm",
                 "content": [
                     {"component": "VSwitch", "props": {"model": "enabled", "label": "启用插件"}},
                     {"component": "VSwitch", "props": {"model": "dup_only_video", "label": "重复检测仅限视频类（占空间资源，跳过图片/字幕等小文件）"}},
-                    {"component": "VCombobox", "props": {
-                        "model": "exclude_dirs",
-                        "label": "排除目录（按地址过滤，不扫描/不清理这些地址下的内容）",
-                        "items": self._exclude_dir_options(),
-                        "multiple": True,
-                        "chips": True,
-                        "clearable": True,
-                        "deletableChips": True,
-                        "delimiters": [",", "\n"],
-                        "placeholder": "选择或输入要排除的路径，如 /media/tv/未分类/anistrm",
-                    }},
-                    {"component": "VTextField", "props": {
-                        "model": "protect_name_keywords",
-                        "label": "保护作品名称（喜欢的资源，不区分大小写，|分隔）",
-                        "clearable": True,
-                        "placeholder": "如: 寻梦环游记|鬼灭之刃|权力的游戏",
-                    }},
                     {"component": "VSwitch", "props": {"model": "delete_to_trash", "label": "删除走回收站（可恢复；回收站不可用时自动回退直接删除）"}},
                     {"component": "VSwitch", "props": {"model": "linked_cleanup", "label": "联动删除（关闭后只删文件本体，不同步清理刮削残留/转移记录/删除事件/空目录）"}},
-                    {"component": "VTextField", "props": {
-                        "model": "reserved_keywords",
-                        "label": "保留关键词（| 分隔；路径任一层目录名命中即永久豁免，不扫描不删除）",
-                        "clearable": True,
-                        "placeholder": "如: 保种|契约|上传",
-                        "hint": "内置：勿删、保种、契约、勿动、donotdelete",
-                    }},
-                    {"component": "VSwitch", "props": {"model": "orphan_scan_enabled", "label": "孤儿 strm 扫描（源目录已删除但媒体库仍有残留的 strm/nfo）"}},
-                    {"component": "VSwitch", "props": {"model": "untransfer_scan_enabled", "label": "下载目录未整理资源扫描（从未经整理的媒体文件，可能是堆积垃圾）"}},
-                    {"component": "VCombobox", "props": {
-                        "model": "untransfer_exclude_dirs",
-                        "label": "未整理资源排除目录（这些目录下的文件不参与扫描）",
-                        "items": self._untransfer_exclude_options(),
-                        "multiple": True,
-                        "chips": True,
-                        "clearable": True,
-                        "deletableChips": True,
-                        "delimiters": [",", "\n"],
-                        "placeholder": "如: /media/downloads/BT下载/保种契约勿删",
-                    }},
-                    {"component": "VTextField", "props": {
-                        "model": "untransfer_exclude_keywords",
-                        "label": "未整理资源排除关键词（| 分隔，文件名或父目录名包含则跳过）",
-                        "clearable": True,
-                        "placeholder": "如: 保种|种子|seed",
-                        "hint": "不区分大小写，匹配文件名和父目录名",
-                    }},
-                    # ---- 一一对应扫描：用于判断下载目录与媒体库是否严格对应，均为可选 ----
-                    {"component": "VSwitch", "props": {"model": "scan_library_entity", "label": "媒体库实体文件扫描（库内非软链的真文件，直接占库空间；可勾选删除改回软链）"}},
-                    {"component": "VSwitch", "props": {"model": "scan_download_dup", "label": "下载库冗余扫描（媒体库已有实体副本的下载源文件，删除不会丢失内容）"}},
-                    {"component": "VSwitch", "props": {"model": "scan_zero_byte", "label": "零字节文件扫描（下载中断或未完成的空文件残留）"}},
-                    {"component": "VSwitch", "props": {"model": "scan_orphan_media_dir", "label": "孤儿媒体目录扫描（媒体库里只有刮削元数据、无任何视频的目录）"}},
-                    {"component": "VCombobox", "props": {
-                        "model": "orphan_scan_source_dirs",
-                        "label": "源目录列表（按此目录里存在的 strm 判断整理目录里哪些是孤儿）",
-                        "items": self._orphan_source_options(),
-                        "multiple": True,
-                        "chips": True,
-                        "clearable": True,
-                        "deletableChips": True,
-                        "delimiters": [",", "\n"],
-                        "placeholder": "如: /media/downloads/网盘/115网盘, /media/downloads/网盘/夸克云盘",
-                    }},
-                    {"component": "VTextField", "props": {
-                        "model": "orphan_scan_keep_disks",
-                        "label": "保留的网盘名关键词（白名单，| 分隔；未命中的 strm 视为孤儿）",
-                        "clearable": True,
-                        "placeholder": "如: 115网盘|夸克云盘",
-                        "hint": "留空时按源目录白名单比对；非空时优先按网盘名关键词过滤",
-                    }},
+                    {
+                        "component": "VExpansionPanels",
+                        "props": {"variant": "accordion", "class": "mt-2"},
+                        "content": [
+                            # ---------- 全局保护：一处配置，所有扫描生效 ----------
+                            {
+                                "component": "VExpansionPanel",
+                                "content": [
+                                    {"component": "VExpansionPanelTitle", "props": {"class": "text-subtitle-2"},
+                                     "content": [{"component": "VIcon", "props": {"icon": "mdi-shield-lock-outline", "color": "success", "class": "mr-2", "size": "small"}},
+                                                 {"component": "span", "text": "全局保护（一次配置，所有扫描都不碰）"}]},
+                                    {"component": "VExpansionPanelText", "content": [
+                                        {"component": "VCombobox", "props": {
+                                            "model": "exclude_dirs",
+                                            "label": "保护目录 / 排除目录（这些地址下的内容所有扫描都不包含）",
+                                            "items": self._exclude_dir_options(),
+                                            "multiple": True,
+                                            "chips": True,
+                                            "clearable": True,
+                                            "deletableChips": True,
+                                            "delimiters": [",", "\n"],
+                                            "placeholder": "选择或输入路径，如 /media/tv/未分类/anistrm",
+                                            "hint": "全局生效：断链/硬链/重复/空目录/孤儿/未整理/实体/冗余/零字节/孤儿目录/Emby 全部适用",
+                                        }},
+                                        {"component": "VTextField", "props": {
+                                            "model": "protect_name_keywords",
+                                            "label": "保护名称（作品名关键词，不区分大小写，| 分隔）",
+                                            "clearable": True,
+                                            "placeholder": "如: 寻梦环游记|鬼灭之刃|权力的游戏",
+                                            "hint": "全局生效：命中名称的资源在所有分类都不会被扫描、展示或删除",
+                                        }},
+                                        {"component": "VTextField", "props": {
+                                            "model": "reserved_keywords",
+                                            "label": "保留关键词（| 分隔；路径任一层目录名命中即永久豁免）",
+                                            "clearable": True,
+                                            "placeholder": "如: 保种|契约|上传",
+                                            "hint": "内置：勿删、保种、契约、勿动、donotdelete",
+                                        }},
+                                    ]},
+                                ],
+                            },
+                            # ---------- 扫描开关：只保留开关，不再重复保护配置 ----------
+                            {
+                                "component": "VExpansionPanel",
+                                "content": [
+                                    {"component": "VExpansionPanelTitle", "props": {"class": "text-subtitle-2"},
+                                     "content": [{"component": "VIcon", "props": {"icon": "mdi-magnify-scan", "color": "primary", "class": "mr-2", "size": "small"}},
+                                                 {"component": "span", "text": "扫描开关"}]},
+                                    {"component": "VExpansionPanelText", "content": [
+                                        {"component": "VSwitch", "props": {"model": "orphan_scan_enabled", "label": "孤儿 strm 扫描（源目录已删除但媒体库仍有残留的 strm/nfo）"}},
+                                        {"component": "VSwitch", "props": {"model": "untransfer_scan_enabled", "label": "下载目录未整理资源扫描（从未经整理的媒体文件）"}},
+                                        {"component": "VSwitch", "props": {"model": "scan_library_entity", "label": "媒体库实体文件扫描（库内非软链的真文件）"}},
+                                        {"component": "VSwitch", "props": {"model": "scan_download_dup", "label": "下载库冗余扫描（媒体库已有实体副本的下载源）"}},
+                                        {"component": "VSwitch", "props": {"model": "scan_zero_byte", "label": "零字节文件扫描（下载中断的空文件残留）"}},
+                                        {"component": "VSwitch", "props": {"model": "scan_orphan_media_dir", "label": "孤儿媒体目录扫描（只有刮削元数据、无任何视频）"}},
+                                    ]},
+                                ],
+                            },
+                            # ---------- 媒体服务器联动 ----------
+                            {
+                                "component": "VExpansionPanel",
+                                "content": [
+                                    {"component": "VExpansionPanelTitle", "props": {"class": "text-subtitle-2"},
+                                     "content": [{"component": "VIcon", "props": {"icon": "mdi-eye-check-outline", "color": "purple", "class": "mr-2", "size": "small"}},
+                                                 {"component": "span", "text": "媒体服务器联动（Emby 已看/久不看）"}]},
+                                    {"component": "VExpansionPanelText", "content": [
+                                        {"component": "VSwitch", "props": {"model": "scan_emby_watched", "label": "启用 Emby 观看联动扫描"}},
+                                        {"component": "VSelect", "props": {
+                                            "model": "emby_server_name",
+                                            "label": "媒体服务器（Emby）",
+                                            "items": self._emby_server_options(),
+                                            "clearable": True,
+                                            "placeholder": "选择要扫描的 Emby 服务器",
+                                            "hint": "仅列出类型为 Emby 的媒体服务器",
+                                        }},
+                                        {"component": "VRow", "props": {"class": "mb-2"}, "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VSwitch", "props": {"model": "emby_watched_only", "label": "只看已看（关闭=按入库天数筛选未看）"}},
+                                            ]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VTextField", "props": {
+                                                    "model": "emby_days_unwatched", "label": "未看天数阈值", "type": "number",
+                                                    "placeholder": "180", "hint": "入库超过该天数仍未看即列为候选",
+                                                }},
+                                            ]},
+                                        ]},
+                                        {"component": "VRow", "props": {"class": "mb-2"}, "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VSwitch", "props": {"model": "emby_include_movie", "label": "包含电影"}},
+                                            ]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 6}, "content": [
+                                                {"component": "VSwitch", "props": {"model": "emby_include_tv", "label": "包含剧集"}},
+                                            ]},
+                                        ]},
+                                        {"component": "VSwitch", "props": {"model": "emby_delete_item", "label": "删除时同步删除 Emby 媒体库条目"}},
+                                    ]},
+                                ],
+                            },
+                            # ---------- 高级：少数专用参数 ----------
+                            {
+                                "component": "VExpansionPanel",
+                                "content": [
+                                    {"component": "VExpansionPanelTitle", "props": {"class": "text-subtitle-2"},
+                                     "content": [{"component": "VIcon", "props": {"icon": "mdi-cog-outline", "color": "grey", "class": "mr-2", "size": "small"}},
+                                                 {"component": "span", "text": "高级（孤儿 strm 参数）"}]},
+                                    {"component": "VExpansionPanelText", "content": [
+                                        {"component": "VCombobox", "props": {
+                                            "model": "orphan_scan_source_dirs",
+                                            "label": "源目录列表（按此目录里存在的 strm 判断整理目录里哪些是孤儿）",
+                                            "items": self._orphan_source_options(),
+                                            "multiple": True,
+                                            "chips": True,
+                                            "clearable": True,
+                                            "deletableChips": True,
+                                            "delimiters": [",", "\n"],
+                                            "placeholder": "如: /media/downloads/网盘/115网盘",
+                                        }},
+                                        {"component": "VTextField", "props": {
+                                            "model": "orphan_scan_keep_disks",
+                                            "label": "保留的网盘名关键词（白名单，| 分隔；未命中的 strm 视为孤儿）",
+                                            "clearable": True,
+                                            "placeholder": "如: 115网盘|夸克云盘",
+                                            "hint": "留空时按源目录白名单比对；非空时优先按网盘名关键词过滤",
+                                        }},
+                                    ]},
+                                ],
+                            },
+                        ],
+                    },
                 ],
             }
         ], {"enabled": False, "exclude_dirs": [], "dup_only_video": True, "protect_name_keywords": "",
@@ -258,7 +365,10 @@ class MediaGarbageCleaner(_PluginBase):
             "untransfer_scan_enabled": False, "delete_to_trash": True, "reserved_keywords": "",
             "linked_cleanup": True,
             "scan_library_entity": False, "scan_download_dup": False,
-            "scan_zero_byte": False, "scan_orphan_media_dir": False}
+            "scan_zero_byte": False, "scan_orphan_media_dir": False,
+            "scan_emby_watched": False, "emby_server_name": "", "emby_watched_only": True,
+            "emby_days_unwatched": 180, "emby_include_movie": True, "emby_include_tv": True,
+            "emby_delete_item": True}
 
     # ==================== 目录候选（下拉选项） ====================
 
@@ -344,6 +454,21 @@ class MediaGarbageCleaner(_PluginBase):
                 continue
             seen.add(s)
             opts.append({"title": s, "value": s})
+        return opts
+
+    def _emby_server_options(self) -> List[Dict[str, str]]:
+        """构建 Emby 媒体服务器下拉候选（仅类型为 emby 的已配置服务器）。"""
+        opts: List[Dict[str, str]] = []
+        try:
+            from app.helper.mediaserver import MediaServerHelper
+            for conf in MediaServerHelper().get_configs().values():
+                if str(conf.type or "").lower() != "emby":
+                    continue
+                name = conf.name or ""
+                if name:
+                    opts.append({"title": name, "value": name})
+        except Exception as e:
+            logger.warning(f"[资源清理] 获取 Emby 服务器列表失败: {e}")
         return opts
 
     def _exclude_dir_options(self) -> List[Dict[str, str]]:
@@ -444,34 +569,6 @@ class MediaGarbageCleaner(_PluginBase):
 
         return self._dedupe_paths(candidates)
 
-    def _untransfer_exclude_options(self) -> List[Dict[str, str]]:
-        """构建未整理资源排除目录下拉候选：下载目录 + 其子目录 + 扫描结果父目录 + 已保存值。"""
-        candidates: List[str] = []
-
-        dl_roots: List[str] = []
-        for d in self._load_dir_configs():
-            dp = getattr(d, "download_path", None)
-            if dp:
-                dl_roots.append(str(dp))
-        for extra in ("/media/downloads", "/media/downloads/BT下载", "/media/downloads/网盘",
-                      "/media/downloads/短剧", "/media/downloads/Anistrm", "/media/downloads/音乐"):
-            if os.path.isdir(extra):
-                dl_roots.append(extra)
-
-        for root in dl_roots:
-            root_norm = root.rstrip("/") or root
-            candidates.append(root_norm)
-            candidates.extend(self._disk_subdirs(root_norm, depth=1))
-
-        for item in (self._scan_results or {}).get("untransferred", [])[:200]:
-            parent = os.path.dirname(item.get("path", ""))
-            if parent:
-                candidates.append(parent)
-
-        candidates.extend(self._untransfer_exclude_dirs or [])
-
-        return self._dedupe_paths(candidates)
-
     def _normalize_path_list(self, raw: Any) -> List[str]:
         """把 VCombobox 提交的 {title,value} 字典列表或纯字符串列表归一化为纯路径字符串列表。
 
@@ -559,8 +656,12 @@ class MediaGarbageCleaner(_PluginBase):
 
     @staticmethod
     def _section_card(title: str, icon: str, color: str, count: int, rows: Optional[List[dict]],
-                      header_actions: Optional[List[dict]] = None) -> dict:
-        """带图标标题与计数 chip 的分类卡片。header_actions 为卡片标题右侧的紧凑按钮（如按分类全选/反选）。"""
+                      header_actions: Optional[List[dict]] = None, grid: bool = False) -> dict:
+        """带图标标题与计数 chip 的分类卡片。header_actions 为卡片标题右侧的紧凑按钮（如按分类全选/反选）。
+
+        grid 为 True 时 rows 按 VRow/VCol 响应式网格渲染（每行多列），
+        用于 Emby 观看联动等横排卡片布局，避免竖排列表浪费空间。
+        """
         header_content = [
             {"component": "VIcon", "props": {"icon": icon, "color": color, "class": "mr-2", "size": "small"}},
             {"component": "span", "text": title},
@@ -572,7 +673,20 @@ class MediaGarbageCleaner(_PluginBase):
             {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": color}, "text": f"{count} 项"}
         )
         if rows:
-            body = {"component": "VList", "props": {"density": "compact", "class": "py-2"}, "content": rows}
+            if grid:
+                # 横排网格：每项一个 VCol（响应式 12/6/4/3 列，一行可容纳多个卡片）
+                cols = []
+                for r in rows:
+                    cols.append({"component": "VCol", "props": {
+                        "cols": 12, "sm": 6, "md": 4, "lg": 3, "xl": 3,
+                    }, "content": [r]})
+                body = {
+                    "component": "VContainer",
+                    "props": {"class": "py-2", "fluid": True},
+                    "content": [{"component": "VRow", "props": {"dense": True}, "content": cols}],
+                }
+            else:
+                body = {"component": "VList", "props": {"density": "compact", "class": "py-2"}, "content": rows}
         else:
             body = {"component": "VCardText", "props": {"class": "text-center text-caption text-medium-emphasis py-4"}, "text": "无此项"}
         return {
@@ -948,6 +1062,150 @@ class MediaGarbageCleaner(_PluginBase):
             })
         return panels
 
+    @staticmethod
+    def _ellipsize_middle(path: str, max_len: int = 48) -> str:
+        """路径过长时省略中间部分，保留头部与尾部，避免撑坏卡片布局。
+
+        例如 /media/tv/未分类/...长段.../Season 1/xxx.strm 会变成
+        /media/tv/未分…xxx.strm。max_len 为总长度阈值，超过才裁剪。
+        """
+        if not path or len(path) <= max_len:
+            return path or ""
+        # 保留尾部文件名与足够多的尾部路径，中间用省略号
+        tail = max(24, max_len // 3)
+        head = max_len - tail - 1
+        return path[:head] + "…" + path[-tail:]
+
+    def _emby_watched_rows(self, items, selected, toggle_api, delete_api, max_groups=100):
+        """Emby 已看/久不看资源专用渲染：每条一个横排卡片（大封面 + 信息 + 操作）。
+
+        卡片在网格中横排，一排可容纳多个；封面放大到约 84x118（海报比例），
+        下方显示标题、年份/类型、原因与最近观看时间，底部为勾选 + 删除。
+        封面缺失时用标题首字占位。
+        """
+        rows = []
+        for idx, item in enumerate(items[:max_groups]):
+            key = f"w:{idx}"
+            title = item.get("title") or ""
+            year = item.get("year") or ""
+            itype = item.get("type") or ""
+            reason = item.get("reason") or ""
+            last_played = item.get("last_played") or ""
+            image = item.get("image") or ""
+            item_id = item.get("item_id") or ""
+            path = item.get("path") or ""
+            is_selected = key in selected
+
+            # 选中态：卡片描边高亮 + 勾选框变绿
+            if is_selected:
+                card_class = "rounded border bg-success-lighten-4"
+                card_style = "border: 2px solid #66BB6A;"
+                cb_variant, cb_color, cb_icon = "flat", "success", "mdi-checkbox-marked"
+            else:
+                card_class = "rounded border"
+                card_style = ""
+                cb_variant, cb_color, cb_icon = "outlined", "grey-darken-1", "mdi-checkbox-blank-outline"
+
+            # 封面块：大尺寸海报，有图用 VImg，无图用标题首字占位
+            cover_w, cover_h = 84, 118
+            if image:
+                cover = {"component": "VImg", "props": {
+                    "src": image, "width": cover_w, "height": cover_h, "cover": True,
+                    "class": "rounded", "style": "flex-shrink: 0;",
+                }}
+            else:
+                cover = {"component": "div", "props": {
+                    "class": "rounded d-flex align-center justify-center text-h6 font-weight-bold",
+                    "style": f"width: {cover_w}px; height: {cover_h}px; flex-shrink: 0; background: rgba(var(--v-theme-primary), 0.15); color: rgba(var(--v-theme-primary), 1);",
+                }, "text": (title or "?")[:1]}
+
+            # 标题行：标题（可换行）+ 年份/类型 chips
+            title_row = [{"component": "span", "props": {
+                "class": "text-subtitle-2 font-weight-medium", "style": "word-break: break-all; line-height: 1.2;",
+            }, "text": title or "(未知)"}]
+            info_content = []
+            info_content.append({"component": "div", "props": {"class": "d-flex align-center flex-wrap"}, "content": title_row})
+            # 年份/类型 chips 行
+            chips = []
+            if year:
+                chips.append({"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "class": "mr-1"}, "text": str(year)})
+            if itype == "movie":
+                chips.append({"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "color": "info", "class": "mr-1"}, "text": "电影"})
+            elif itype == "series":
+                chips.append({"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "color": "primary", "class": "mr-1"}, "text": "剧集"})
+            if chips:
+                info_content.append({"component": "div", "props": {"class": "d-flex flex-wrap mt-1"}, "content": chips})
+
+            # 原因 + 最近观看
+            sub_parts = []
+            if reason:
+                sub_parts.append(reason)
+            if last_played:
+                sub_parts.append(f"最近观看 {last_played[:10]}")
+            sub_text = "｜".join(sub_parts) if sub_parts else "—"
+            info_content.append({"component": "div", "props": {
+                "class": "text-caption text-medium-emphasis mt-1", "style": "word-break: break-all;",
+            }, "text": sub_text})
+
+            # 资源路径行：过长时省略中间部分，悬停用原生 title 显示完整路径。
+            # 注意：不能用 VTooltip —— PageRender 的 JSON 渲染器把 content 当作
+            # 默认 slot（tooltip 内容）渲染，VTooltip 没有 activator（触发元素）时
+            # 既显示不了内容也显示不了触发元素，整行会消失。改用 div + title 属性
+            # （浏览器原生悬停提示），最稳妥。
+            if path:
+                display_path = self._ellipsize_middle(path, 44)
+                path_props = {
+                    "class": "text-caption text-medium-emphasis mt-1",
+                    "style": "word-break: break-all;",
+                }
+                # 有省略时用原生 title 悬停显示完整路径
+                if display_path != path:
+                    path_props["title"] = path
+                path_row = {
+                    "component": "div",
+                    "props": path_props,
+                    "text": display_path,
+                }
+                info_content.append(path_row)
+
+            info_block = {"component": "div", "props": {"class": "d-flex flex-column flex-grow-1 min-width-0"}, "content": info_content}
+
+            # 勾选 + 删除 操作行
+            checkbox = {
+                "component": "VBtn",
+                "props": {"icon": cb_icon, "size": "small", "variant": cb_variant,
+                          "color": cb_color, "class": "ma-0 pa-0 mr-1"},
+                "events": {"click": {"api": toggle_api, "method": "post",
+                                     "params": {"key": key}}},
+            }
+            delete_btn = {
+                "component": "VBtn",
+                "props": {"size": "x-small", "variant": "flat", "color": "error", "density": "comfortable"},
+                "text": "删除",
+                "events": {"click": {"api": delete_api, "method": "post",
+                                     "params": {"type": "emby_watched", "path": path, "item_id": item_id, "title": title}}},
+            }
+            action_row = {"component": "div", "props": {"class": "d-flex align-center mt-2"}, "content": [checkbox, {"component": "VSpacer"}, delete_btn]}
+
+            # 主体：封面 + 信息列 + 操作行
+            card_content = [
+                {"component": "div", "props": {"class": "d-flex"}, "content": [
+                    cover,
+                    {"component": "div", "props": {"class": "d-flex flex-column flex-grow-1 ml-2"}, "content": [info_block]},
+                ]},
+                action_row,
+            ]
+
+            card_props: Dict[str, Any] = {"variant": "outlined", "class": card_class, "height": "100%"}
+            if card_style:
+                card_props["style"] = card_style
+            rows.append({
+                "component": "VCard",
+                "props": card_props,
+                "content": [{"component": "VCardText", "props": {"class": "pa-2"}, "content": card_content}],
+            })
+        return rows
+
     def get_page(self) -> Optional[List[dict]]:
         """返回插件详情页面：扫描结果、统计与操作区。"""
         results = self._scan_results
@@ -1009,6 +1267,7 @@ class MediaGarbageCleaner(_PluginBase):
             ("库内实体文件", "library_entity", "mdi-file-video-outline", "teal", "直接占库空间"),
             ("下载库冗余", "download_duplicate_of_entity", "mdi-file-tray-arrow-up-outline", "light-green", "库内已有实体副本"),
             ("孤儿媒体目录", "orphan_media_dir", "mdi-folder-account-off-outline", "orange", "只剩刮削元数据"),
+            ("Emby已看/久不看", "emby_watched", "mdi-eye-check-outline", "purple", "媒体服务器观看联动"),
         ]
         nonzero_cards: List[dict] = []
         zero_titles: List[str] = []
@@ -1018,13 +1277,18 @@ class MediaGarbageCleaner(_PluginBase):
             else:
                 zero_titles.append(_title)
 
-        top_blocks: List[dict] = [
+        top_blocks: List[dict] = []
+        # 最近一次删除结果提示条：置顶显示，确保删除后用户必然看到结果
+        _notice = self._notice_alert()
+        if _notice:
+            top_blocks.append(_notice)
+        top_blocks.extend([
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2"},
-             "text": "扫描 11 类可清理项：勾选后「删除选中」清理勾选部分，或「全部删除」一次清完；删除后自动刷新并推送通知。"},
+             "text": "扫描 12 类可清理项（含 Emby 已看/久不看联动）：勾选后「删除选中」清理勾选部分，或「全部删除」一次清完；删除后自动刷新并推送通知。"},
             {"component": "VAlert", "props": {"type": "success", "variant": "tonal", "density": "compact", "class": "mb-2",
              "prepend-icon": "mdi-shield-lock-outline"},
              "text": "保护：命中「勿删/保种/契约」等标记的路径不扫描不删除；下载器仍在做种或下载的文件不会列为未整理资源；未整理资源删除前反查整理记录；下载库冗余要求媒体库实体副本确实存在才放行；孤儿目录删除前复核确无有效视频；删除走回收站可恢复（可在设置页关闭）。"},
-        ]
+        ])
         if has_results:
             if zero_titles:
                 if len(zero_titles) <= 5:
@@ -1032,7 +1296,7 @@ class MediaGarbageCleaner(_PluginBase):
                 else:
                     zero_note = "、".join(zero_titles[:5]) + f" 等 {len(zero_titles)} 类均为 0"
             else:
-                zero_note = "11 类全部有可清理项"
+                zero_note = "12 类全部有可清理项"
             top_blocks.append({
                 "component": "VAlert", "props": {"type": "warning", "variant": "tonal", "density": "compact", "class": "mb-2",
                  "prepend-icon": "mdi-alert-circle-outline"},
@@ -1181,6 +1445,24 @@ class MediaGarbageCleaner(_PluginBase):
                 orphan_media_dir, selected, toggle_api, delete_api,
             )
             page.append(self._section_card("孤儿媒体目录（只剩刮削元数据）", "mdi-folder-account-off-outline", "orange", len(orphan_media_dir), rows, header_actions=cat_sel("o")))
+
+        # Emby 已看/久不看资源（带封面，多选一键删除）
+        emby_watched = results.get("emby_watched", [])
+        if emby_watched:
+            watched_count = sum(1 for i in emby_watched if i.get("reason") == "已看")
+            unwatched_count = len(emby_watched) - watched_count
+            page.append({
+                "component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2",
+                 "prepend-icon": "mdi-eye-check-outline"},
+                "text": f"共 {len(emby_watched)} 个 Emby 资源（已看 {watched_count} 个，久看不看 {unwatched_count} 个）。"
+                        f"勾选后「删除选中」或点行内「删除」即删除媒体库文件；"
+                        + ("同时删除 Emby 媒体库条目（可在设置页关闭联动）。" if self._emby_delete_item else "Emby 媒体库条目保留（联动关闭）。")
+                        + "删除前会复核路径仍在保留区之外。",
+            })
+            rows = self._emby_watched_rows(
+                emby_watched, selected, toggle_api, delete_api,
+            )
+            page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_watched), rows, header_actions=cat_sel("w"), grid=True))
 
         # 占位区：无垃圾时分两种情况，必须给用户明确反馈
         if not has_results:
@@ -1732,6 +2014,198 @@ class MediaGarbageCleaner(_PluginBase):
         found.sort(key=lambda x: _mtime(x["path"]))
         return found
 
+    # ==================== Emby 观看联动扫描 ====================
+
+    def _get_emby_instance(self):
+        """获取配置的 Emby 媒体服务器实例。
+
+        通过 MediaServerHelper 按名称取类型为 emby 的服务实例；
+        未配置服务器名时回退到第一个启用的 Emby 服务器。
+        返回 (instance, name)；找不到时返回 (None, "")。
+        """
+        try:
+            from app.helper.mediaserver import MediaServerHelper
+            helper = MediaServerHelper()
+            name = (self._emby_server_name or "").strip()
+            services = helper.get_services(type_filter="emby")
+            if not services:
+                logger.warning("[资源清理] 未找到可用的 Emby 媒体服务器")
+                return None, ""
+            if name and name in services:
+                inst = services[name].instance
+                if inst and not inst.is_inactive():
+                    return inst, name
+                logger.warning(f"[资源清理] Emby 服务器 {name} 未连接，尝试其它实例")
+            # 回退：第一个已连接的 Emby
+            for svc_name, svc in services.items():
+                inst = svc.instance
+                if inst and not inst.is_inactive():
+                    return inst, svc_name
+            logger.warning("[资源清理] 没有已连接的 Emby 服务器")
+            return None, ""
+        except Exception as e:
+            logger.error(f"[资源清理] 获取 Emby 实例失败: {e}")
+            return None, ""
+
+    def _scan_emby_watched_scan(self) -> List[Dict[str, Any]]:
+        """扫描 Emby 媒体库中已看/入库久不看的资源（带封面，供多选删除）。
+
+        注意：方法名带 _scan 后缀，避免与配置布尔字段 _scan_emby_watched 撞名
+        （Python 属性查找中实例属性优先于类方法，撞名会把方法遮蔽成 bool，静默失效）。
+
+        判定规则（两个模式，由配置 emby_watched_only 决定）：
+        - 只看已看：user_state.played == True 的条目（电影/剧集系列），
+          附带最近观看时间供用户判断是否久看。
+        - 按入库天数筛未看：未看（played=False）且入库超过 emby_days_unwatched 天。
+
+        返回条目带：item_id、title、year、type(movie/tv)、path（媒体库文件路径）、
+        image（封面）、last_played（最近观看）、added（入库时间）、tmdbid。
+        """
+        if not self._scan_emby_watched:
+            return []
+        inst, server_name = self._get_emby_instance()
+        if not inst:
+            return []
+        logger.info(f"[资源清理] 开始 Emby 观看联动扫描：服务器 {server_name}")
+
+        found: List[Dict[str, Any]] = []
+        try:
+            # 遍历媒体服务器媒体库，逐个媒体库取 Movie/Series 条目。
+            # get_emby_virtual_folders 返回 {Id, Name, Path}，Id 是虚拟文件夹的 ItemId，
+            # 可直接作为 get_items 的 parent。
+            libs = inst.get_emby_virtual_folders() if hasattr(inst, "get_emby_virtual_folders") else []
+            for lib in libs or []:
+                lib_id = lib.get("Id") or lib.get("id") if isinstance(lib, dict) else None
+                if not lib_id:
+                    continue
+                try:
+                    items = inst.get_items(parent=lib_id, start_index=0, limit=-1)
+                    for item in items or []:
+                        if not item:
+                            continue
+                        itype = str(item.item_type or "").lower()
+                        if itype not in ("movie", "series"):
+                            continue
+                        if itype == "movie" and not self._emby_include_movie:
+                            continue
+                        if itype == "series" and not self._emby_include_tv:
+                            continue
+                        user_state = item.user_state
+                        played = bool(user_state and user_state.played)
+                        last_played = user_state.last_played_date if user_state else None
+                        # 判断是否命中
+                        if self._emby_watched_only:
+                            if not played:
+                                continue
+                            reason = "已看"
+                        else:
+                            if played:
+                                continue
+                            # 入库超过天数未看
+                            if not self._emby_days_unwatched or self._emby_days_unwatched <= 0:
+                                continue
+                            added = self._emby_item_added_date(inst, item.item_id)
+                            if not added:
+                                continue
+                            try:
+                                added_dt = datetime.strptime(added[:10], "%Y-%m-%d")
+                            except Exception:
+                                continue
+                            days = (datetime.now() - added_dt).days
+                            if days < self._emby_days_unwatched:
+                                continue
+                            reason = f"入库 {days} 天未看"
+                        # 封面图
+                        image = self._emby_item_image(inst, item.item_id)
+                        path = item.path or ""
+                        # 全局排除目录 / 全局保护名称对所有分类生效，Emby 分类同样适用
+                        if path and (self._is_excluded(path) or self._is_reserved(path)):
+                            continue
+                        if self._name_protected(item.title or ""):
+                            continue
+                        found.append({
+                            "item_id": str(item.item_id or ""),
+                            "title": item.title or "",
+                            "year": item.year,
+                            "type": itype,
+                            "path": path,
+                            "image": image or "",
+                            "last_played": last_played or "",
+                            "reason": reason,
+                            "tmdbid": item.tmdbid,
+                            "server": server_name,
+                            "item_type": "emby_watched",
+                            "safe_reason": reason,
+                        })
+                except Exception as e:
+                    logger.warning(f"[资源清理] 媒体库 {lib_id} Emby 扫描失败，已跳过: {e}")
+        except Exception as e:
+            logger.error(f"[资源清理] Emby 观看联动扫描出错: {e}")
+            return []
+
+        # 排序：已看的按最近观看时间倒序（最近看的在前），未看的按入库时间
+        found.sort(key=lambda x: (x.get("last_played") or "", x.get("title") or ""), reverse=True)
+        logger.info(f"[资源清理] Emby 观看联动扫描完成：命中 {len(found)} 个")
+        return found
+
+    @staticmethod
+    def _emby_item_image(inst, item_id: str) -> str:
+        """获取 Emby 条目的主图（Primary）URL。"""
+        try:
+            if not item_id:
+                return ""
+            host = getattr(inst, "_host", "") or ""
+            apikey = getattr(inst, "_apikey", "") or ""
+            if host and apikey:
+                return f"{host}Items/{item_id}/Images/Primary?api_key={apikey}&tag=&maxWidth=200"
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _emby_item_added_date(inst, item_id: str) -> Optional[str]:
+        """获取 Emby 条目的入库时间（DateCreated，ISO 字符串）。"""
+        try:
+            if not item_id:
+                return None
+            host = getattr(inst, "_host", "") or ""
+            apikey = getattr(inst, "_apikey", "") or ""
+            if not host or not apikey:
+                return None
+            user = getattr(inst, "user", None) or ""
+            if not user:
+                return None
+            url = f"{host}emby/Users/{user}/Items/{item_id}"
+            res = RequestUtils(timeout=10).get_res(url, {"api_key": apikey})
+            if res and res.status_code == 200:
+                return res.json().get("DateCreated")
+        except Exception:
+            pass
+        return None
+
+    def _emby_delete_media_item(self, item_id: str) -> bool:
+        """删除 Emby 媒体库条目本体（联动删除开关开启时调用）。"""
+        if not self._emby_delete_item or not item_id:
+            return False
+        try:
+            inst, _ = self._get_emby_instance()
+            if not inst:
+                return False
+            host = getattr(inst, "_host", "") or ""
+            apikey = getattr(inst, "_apikey", "") or ""
+            if not host or not apikey:
+                return False
+            url = f"{host}emby/Items/{item_id}"
+            res = RequestUtils(timeout=15).delete_res(url, params={"api_key": apikey})
+            if res and res.status_code in (200, 204):
+                logger.info(f"[资源清理] 已删除 Emby 媒体库条目 {item_id}")
+                return True
+            logger.warning(f"[资源清理] 删除 Emby 媒体库条目 {item_id} 失败（状态 {res.status_code if res else '无响应'}）")
+            return False
+        except Exception as e:
+            logger.warning(f"[资源清理] 删除 Emby 条目异常: {e}")
+            return False
+
     def _scan_all(self) -> dict:
         """执行全量扫描，返回所有垃圾项。
 
@@ -1757,6 +2231,7 @@ class MediaGarbageCleaner(_PluginBase):
             ("download_duplicate_of_entity", self._scan_download_duplicate_of_entity),
             ("zero_byte", self._scan_zero_byte_scan),
             ("orphan_media_dir", self._scan_orphan_media_dir_scan),
+            ("emby_watched", self._scan_emby_watched_scan),
         )
         for key, fn in scanners:
             try:
@@ -1776,10 +2251,11 @@ class MediaGarbageCleaner(_PluginBase):
             "download_duplicate_of_entity": len(results["download_duplicate_of_entity"]),
             "zero_byte": len(results["zero_byte"]),
             "orphan_media_dir": len(results["orphan_media_dir"]),
+            "emby_watched": len(results["emby_watched"]),
             "total": sum(len(results[k]) for k in (
                 "broken_symlinks", "hardlinks", "duplicates", "empty_dirs", "failed_transfers",
                 "orphan_streams", "untransferred", "library_entity", "download_duplicate_of_entity",
-                "zero_byte", "orphan_media_dir",
+                "zero_byte", "orphan_media_dir", "emby_watched",
             )),
         }
         self._scan_results = results
@@ -1799,10 +2275,10 @@ class MediaGarbageCleaner(_PluginBase):
         """获取缓存的扫描结果。"""
         return self._scan_results or {
             "broken_symlinks": [], "hardlinks": [], "duplicates": [], "empty_dirs": [], "failed_transfers": [],
-            "orphan_streams": [],
-            "untransferred": self._scan_untransferred(),
+            "orphan_streams": [], "untransferred": self._scan_untransferred(), "emby_watched": [],
             "summary": {"broken_symlinks": 0, "hardlinks": 0, "duplicates": 0, "empty_dirs": 0,
-                        "failed_transfers": 0, "orphan_streams": 0, "untransferred": 0, "total": 0},
+                        "failed_transfers": 0, "orphan_streams": 0, "untransferred": 0,
+                        "emby_watched": 0, "total": 0},
         }
 
     def _scan_broken_symlinks(self) -> List[Dict[str, Any]]:
@@ -2313,28 +2789,15 @@ class MediaGarbageCleaner(_PluginBase):
         return False
 
     def _is_untransfer_excluded(self, path: str) -> bool:
-        """检查路径是否在未整理资源排除列表中。
+        """检查未整理资源是否被全局排除目录或全局保护名称命中。
 
-        排除逻辑：
-        1) 路径前缀匹配排除目录
-        2) 文件名或父目录名包含排除关键词（不区分大小写，| 分隔）
+        统一走全局配置：排除目录与保护名称在设置页只配一处，所有扫描共用。
         """
-        # 排除目录
-        norm = os.path.normpath(path)
-        for exclude in self._untransfer_exclude_dirs:
-            e = os.path.normpath(exclude)
-            if norm.startswith(e + os.sep) or norm == e:
-                return True
-        # 排除关键词
-        if self._untransfer_exclude_keywords:
-            name = os.path.basename(path)
-            parent = os.path.basename(os.path.dirname(path))
-            combined = (name + "|" + parent).lower()
-            for kw in self._untransfer_exclude_keywords.split("|"):
-                kw = kw.strip().lower()
-                if kw and kw in combined:
-                    return True
-        return False
+        if self._is_excluded(path):
+            return True
+        name = os.path.basename(path)
+        parent = os.path.basename(os.path.dirname(path))
+        return self._name_protected(name) or self._name_protected(parent)
 
     def _get_library_dirs(self) -> List[str]:
         """获取所有媒体库目录。
@@ -2874,6 +3337,57 @@ class MediaGarbageCleaner(_PluginBase):
                     self._notify_result("删除完成", msg, size=omd_size)
                 return {"success": True, "message": msg, "type": "orphan_media_dir", "name": os.path.basename(path)}
 
+            elif item_type == "emby_watched":
+                # Emby 已看/久不看资源：删除媒体库文件 + 联动清理 + 可选删除 Emby 媒体库条目。
+                # item 由 _resolve_selected_items / _collect_all_items 传入，含 path / item_id / title / image。
+                emby_item_id = data.get("item_id") or ""
+                emby_title = data.get("title") or ""
+                emby_path = path or ""
+                # 1) 先删媒体库文件（如果 path 存在且是文件/软链）
+                file_deleted = False
+                file_size = 0
+                cleanup_result = {"scrap_cleaned": 0, "history_cleaned": 0, "dirs_cleaned": 0,
+                                  "protected": False, "scrap_paths": [], "dirs_removed": []}
+                if emby_path and (os.path.isfile(emby_path) or os.path.islink(emby_path)):
+                    if self._is_reserved(emby_path):
+                        msg = f"保留路径，已拒绝删除: {os.path.basename(emby_path)}"
+                        logger.warning(msg)
+                        if not silent:
+                            self._notify_result("删除被拒绝", msg, fail=True)
+                        return {"success": False, "message": msg}
+                    try:
+                        file_size = os.path.getsize(emby_path) if os.path.isfile(emby_path) else 0
+                    except OSError:
+                        file_size = 0
+                    cleanup_result = self._cleanup_after_delete(emby_path, item_type)
+                    mode_used, removed_msg = self._remove_file(emby_path)
+                    file_deleted = True
+                    file_msg = f"{removed_msg}媒体文件: {os.path.basename(emby_path)}"
+                else:
+                    file_msg = "媒体文件路径不存在，已跳过文件删除"
+                # 2) 可选删除 Emby 媒体库条目（让媒体服务器不再显示该条目）
+                emby_deleted = False
+                if emby_item_id and self._emby_delete_item:
+                    emby_deleted = self._emby_delete_media_item(emby_item_id)
+                # 3) 更新扫描结果
+                self._scan_results["emby_watched"] = [
+                    x for x in self._scan_results.get("emby_watched", []) if x.get("item_id") != emby_item_id
+                ]
+                self._update_summary()
+                self.save_data("scan_results", self._scan_results)
+                parts = [file_msg]
+                if emby_item_id:
+                    if self._emby_delete_item:
+                        parts.append("Emby条目" + ("已删除" if emby_deleted else "删除失败"))
+                    else:
+                        parts.append("Emby条目保留（联动关闭）")
+                msg = f"已删除: {emby_title or os.path.basename(emby_path) or emby_item_id}｜" + "；".join(parts)
+                if not silent:
+                    self._notify_result("删除完成", msg, linked_cleanup=cleanup_result, size=file_size)
+                return {"success": True, "message": msg, "type": "emby_watched",
+                        "name": emby_title or os.path.basename(emby_path) or emby_item_id,
+                        "linked": cleanup_result}
+
             msg = "无法删除（项目可能已不存在或参数不匹配）"
             if not silent:
                 self._notify_result("删除失败", msg, fail=True)
@@ -3018,12 +3532,13 @@ class MediaGarbageCleaner(_PluginBase):
             "download_duplicate_of_entity": len(results.get("download_duplicate_of_entity", [])),
             "zero_byte": len(results.get("zero_byte", [])),
             "orphan_media_dir": len(results.get("orphan_media_dir", [])),
+            "emby_watched": len(results.get("emby_watched", [])),
             "total": len(results.get("broken_symlinks", [])) + len(results.get("hardlinks", []))
             + len(results.get("duplicates", [])) + len(results.get("empty_dirs", []))
             + len(results.get("failed_transfers", [])) + len(results.get("orphan_streams", []))
             + len(results.get("untransferred", [])) + len(results.get("library_entity", []))
             + len(results.get("download_duplicate_of_entity", [])) + len(results.get("zero_byte", []))
-            + len(results.get("orphan_media_dir", [])),
+            + len(results.get("orphan_media_dir", [])) + len(results.get("emby_watched", [])),
         }
 
     # ==================== 交互端点（选中 / 批量 / 刷新） ====================
@@ -3053,7 +3568,7 @@ class MediaGarbageCleaner(_PluginBase):
         category 为 None 时返回所有分类。category 取值：b/h/e/f。
         """
         mapping = (("broken_symlinks", "b"), ("hardlinks", "h"), ("duplicates", "d"), ("empty_dirs", "e"), ("orphan_streams", "s"), ("failed_transfers", "f"), ("untransferred", "u"),
-                   ("library_entity", "l"), ("download_duplicate_of_entity", "r"), ("zero_byte", "z"), ("orphan_media_dir", "o"))
+                   ("library_entity", "l"), ("download_duplicate_of_entity", "r"), ("zero_byte", "z"), ("orphan_media_dir", "o"), ("emby_watched", "w"))
         if category:
             mapping = [m for m in mapping if m[1] == category]
         keys: List[str] = []
@@ -3068,7 +3583,7 @@ class MediaGarbageCleaner(_PluginBase):
         category: b(断链软链) / h(硬链) / e(空目录) / f(失败记录)
         mode: all(全选) / invert(反选)
         """
-        if category not in ("b", "h", "e", "f", "s", "u", "l", "r", "z", "o"):
+        if category not in ("b", "h", "e", "f", "s", "u", "l", "r", "z", "o", "w"):
             return {"success": False, "message": "无效的分类"}
         keys = self._visible_keys(category)
         if mode == "invert":
@@ -3098,6 +3613,7 @@ class MediaGarbageCleaner(_PluginBase):
             "r": ("download_duplicate_of_entity", "download_duplicate_of_entity", "path"),
             "z": ("zero_byte", "zero_byte", "path"),
             "o": ("orphan_media_dir", "orphan_media_dir", "path"),
+            "w": ("emby_watched", "emby_watched", "item_id"),
         }
         for key, kind in list((self._selected or {}).items()):
             idx = self._key_index(key)
@@ -3105,6 +3621,14 @@ class MediaGarbageCleaner(_PluginBase):
                 item = self._item_by_index("failed_transfers", idx)
                 if item:
                     items.append({"type": "failed_transfer", "id": item.get("id")})
+                continue
+            if kind == "w":
+                # Emby 观看联动：整条 item 传给删除逻辑（含 path / item_id / title / image）
+                item = self._item_by_index("emby_watched", idx)
+                if item and item.get("item_id"):
+                    merged = dict(item)
+                    merged["type"] = "emby_watched"
+                    items.append(merged)
                 continue
             spec = kind_map.get(kind)
             if not spec:
@@ -3141,7 +3665,11 @@ class MediaGarbageCleaner(_PluginBase):
             items.append({"type": "zero_byte", "path": it.get("path", "")})
         for it in results.get("orphan_media_dir", []):
             items.append({"type": "orphan_media_dir", "path": it.get("path", "")})
-        return [i for i in items if i.get("path") or i.get("id")]
+        for it in results.get("emby_watched", []):
+            merged = dict(it)
+            merged["type"] = "emby_watched"
+            items.append(merged)
+        return [i for i in items if i.get("path") or i.get("id") or i.get("item_id")]
 
     @staticmethod
     def _sum_items_size(items: List[dict]) -> int:
@@ -3363,6 +3891,14 @@ class MediaGarbageCleaner(_PluginBase):
         p = item.get("path")
         if not p:
             return 0
+        if item.get("type") == "emby_watched":
+            # Emby 条目：path 可能是媒体库文件路径，取其实大小；无 path 时按 0 计
+            if not os.path.isfile(p):
+                return 0
+            try:
+                return os.path.getsize(p)
+            except OSError:
+                return 0
         if item.get("type") == "orphan_media_dir":
             total = 0
             try:
@@ -3395,6 +3931,7 @@ class MediaGarbageCleaner(_PluginBase):
             "library_entity": "库内实体文件",
             "download_duplicate_of_entity": "下载库冗余",
             "orphan_media_dir": "孤儿媒体目录",
+            "emby_watched": "Emby已看/久不看",
         }.get(itype, itype)
 
     def _build_type_lines(self, type_counter: Dict[str, int], type_size: Dict[str, int]) -> List[str]:
@@ -3470,3 +4007,66 @@ class MediaGarbageCleaner(_PluginBase):
             )
         except Exception as err:  # noqa: BLE001
             logger.debug(f"[MediaGarbageCleaner] 通知发送失败（忽略）: {err}")
+        # 页面顶部提示独立于通知渠道写入：通知可能被关闭或过滤，但页面上必须
+        # 能看到「删除成功/失败」与释放空间，否则删除后界面变化不明显，
+        # 用户会误以为「点了没反应」。
+        self._set_last_notice(title=title, text=text, size=size, fail=fail,
+                              detail_lines=detail_lines, top_items=top_items,
+                              top_label=top_label)
+
+    def _set_last_notice(self, title: str, text: str, size: int = 0, fail: bool = False,
+                         detail_lines: Optional[List[str]] = None,
+                         top_items: Optional[List[str]] = None,
+                         top_label: str = "已删除") -> None:
+        """记录最近一次删除结果，供详情页顶部显示可见提示条。
+
+        通知渠道可能被关闭或被过滤，页面提示条保证用户必然能看到「删除成功/失败」
+        与释放空间，避免把「已删除但界面变化不明显」误判成按钮没反应。
+        """
+        try:
+            lines: List[str] = [text]
+            if detail_lines:
+                lines.extend(list(detail_lines)[:6])
+            if top_items:
+                lines.extend(self._top_items(top_items, top_label))
+            self._last_notice = {
+                "title": title,
+                "text": "\n".join([x for x in lines if x]),
+                "size_text": self._format_size(size) if size and size > 0 else "",
+                "fail": bool(fail),
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self.save_data("last_notice", self._last_notice)
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"[MediaGarbageCleaner] 记录页面提示失败（忽略）: {err}")
+
+    def _notice_alert(self) -> Optional[dict]:
+        """把最近一次删除结果转为顶部提示条；超过 10 分钟或不存在时返回 None。"""
+        notice = self._last_notice
+        if not notice or not isinstance(notice, dict):
+            return None
+        try:
+            ts = datetime.strptime(str(notice.get("ts") or ""), "%Y-%m-%d %H:%M:%S")
+            if (datetime.now() - ts).total_seconds() > 600:
+                return None
+        except Exception:
+            return None
+        fail = bool(notice.get("fail"))
+        title = str(notice.get("title") or "")
+        body = str(notice.get("text") or "")
+        size_text = str(notice.get("size_text") or "")
+        head = f"{title}｜{body}" if body else title
+        if size_text:
+            head = f"{head}（释放 {size_text}）"
+        return {
+            "component": "VAlert",
+            "props": {
+                "type": "error" if fail else "success",
+                "variant": "flat",
+                "density": "comfortable",
+                "class": "mb-2",
+                "prepend-icon": "mdi-alert-circle-outline" if fail else "mdi-check-circle-outline",
+                "title": "最近操作：" + (str(notice.get("ts") or "")),
+                "text": head,
+            },
+        }
