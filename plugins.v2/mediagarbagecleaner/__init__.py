@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.15.2"
+    plugin_version = "1.16.1"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -75,6 +75,7 @@ class MediaGarbageCleaner(_PluginBase):
     _linked_cleanup: bool = True  # 联动删除开关：删除时同步清理刮削残留/转移记录/发送删除事件/清空目录
     _last_notice: Optional[Dict[str, Any]] = None  # 最近一次删除结果提示（页面顶部可见提示条）
     _category_filter: str = ""  # 分类视图筛选（空=显示全部；b/h/d/e/f/s/u/l/r/z/o/w 只显示该分类）
+    _emby_filter: Dict[str, str] = {}  # Emby 细分筛选（emby_status / emby_type / emby_path）
 
     def init_plugin(self, config: dict = None) -> None:
         """根据插件配置初始化运行状态。"""
@@ -208,6 +209,7 @@ class MediaGarbageCleaner(_PluginBase):
             {"path": "/toggle_select", "endpoint": self._toggle_select, "methods": ["POST"], "summary": "切换选中状态", "auth": "bear"},
             {"path": "/select_clear", "endpoint": self._select_clear, "methods": ["GET"], "summary": "清空所有选中", "auth": "bear"},
             {"path": "/filter_category", "endpoint": self._filter_category, "methods": ["GET"], "summary": "切换分类视图（只看某一类/恢复全部）", "auth": "bear"},
+            {"path": "/filter_emby", "endpoint": self._filter_emby, "methods": ["GET"], "summary": "切换 Emby 筛选（已看/久不看/电影/剧集/路径）", "auth": "bear"},
             {"path": "/select_category", "endpoint": self._select_category, "methods": ["GET"], "summary": "按分类全选/反选可见项目", "auth": "bear"},
             {"path": "/batch_delete_selected", "endpoint": self._batch_delete_selected, "methods": ["POST"], "summary": "删除已选中的项目", "auth": "bear"},
             {"path": "/request_delete", "endpoint": self._request_delete, "methods": ["GET"], "summary": "发起删除请求（可一次确认直接执行）", "auth": "bear"},
@@ -1090,7 +1092,8 @@ class MediaGarbageCleaner(_PluginBase):
         """
         rows = []
         for idx, item in enumerate(items[:max_groups]):
-            key = f"w:{idx}"
+            # key 用原始下标：筛选后仍能正确定位到未筛选列表中的同一条目
+            key = f"w:{item.get('_idx', idx)}"
             title = item.get("title") or ""
             year = item.get("year") or ""
             itype = item.get("type") or ""
@@ -1346,12 +1349,14 @@ class MediaGarbageCleaner(_PluginBase):
             {"component": "VRow", "content": [
                 self._action_button("开始扫描", "mdi-magnify-scan", "primary", scan_api, method="get"),
                 self._action_button(f"删除选中 ({selected_count})" if selected_count else "删除选中", "mdi-delete", "error", request_selected_api, method="get", disabled=selected_count == 0),
-                # 分类视图下禁用「全部删除」：此时页面只展示一类，用户看不到其它类，
-                # 若仍可一键删全部极易造成误删。恢复全部视图后按钮自动可用。
+                # 存在任一筛选（分类视图或 Emby 细分筛选）时禁用「全部删除」：
+                # 此时页面只展示筛选后的部分条目，用户看不到其余项，
+                # 若仍可一键删全部极易造成误删。清除筛选后按钮自动可用。
                 self._action_button(
-                    (f"全部删除 ({total})" if total else "全部删除") if not self._category_filter else "全部删除（请先显示全部）",
+                    (f"全部删除 ({total})" if total else "全部删除")
+                    if not (self._category_filter or self._emby_filter_active()) else "全部删除（请先清除筛选）",
                     "mdi-delete-alert", "error", request_all_api, method="get",
-                    disabled=(not has_results) or bool(self._category_filter)),
+                    disabled=(not has_results) or bool(self._category_filter) or self._emby_filter_active()),
                 self._action_button("清空选择", "mdi-close-circle", "grey", select_clear_api, method="get", disabled=selected_count == 0),
             ]},
             {"component": "VRow", "content": [
@@ -1493,18 +1498,76 @@ class MediaGarbageCleaner(_PluginBase):
         if emby_watched and self._cat_visible("w"):
             watched_count = sum(1 for i in emby_watched if i.get("reason") == "已看")
             unwatched_count = len(emby_watched) - watched_count
+            # Emby 细分筛选：已看 / 久不看 分开，另有 电影 / 剧集 / 路径
+            emby_filtered = self._emby_filtered(emby_watched)
+            _cur = self._emby_filter or {}
+            _cur_status = str(_cur.get("emby_status") or "")
+            _cur_type = str(_cur.get("emby_type") or "")
+            _cur_path = str(_cur.get("emby_path") or "")
+            _has_filter = self._emby_filter_active()
+            emby_filter_api = f"plugin/MediaGarbageCleaner/filter_emby?token={api_token}"
+            clear_emby_api = f"plugin/MediaGarbageCleaner/filter_emby?key=&value=&token={api_token}"
+
+            def _fchip(label: str, key: str, value: str, active: bool, color: str) -> dict:
+                """构造一个可切换的 Emby 筛选按钮（再次点击同值即取消）。"""
+                return {
+                    "component": "VBtn",
+                    "props": {
+                        "size": "x-small", "class": "text-none mr-1 mb-1",
+                        "variant": "flat" if active else "tonal",
+                        "color": color if active else "grey-darken-1",
+                        "prepend-icon": "mdi-check" if active else "",
+                    },
+                    "text": label,
+                    "events": {"click": {"api": f"{emby_filter_api}&key={key}&value={value}", "method": "get"}},
+                }
+
+            filter_chips: List[dict] = [
+                _fchip(f"已看 {watched_count}", "status", "watched", _cur_status == "watched", "success"),
+                _fchip(f"久不看 {unwatched_count}", "status", "unwatched", _cur_status == "unwatched", "warning"),
+                {"component": "div", "props": {"class": "mx-2", "style": "width:1px;height:20px;background:rgba(var(--v-theme-on-surface),0.2);"}},
+                _fchip("电影", "type", "movie", _cur_type == "movie", "info"),
+                _fchip("剧集", "type", "tv", _cur_type == "tv", "primary"),
+            ]
+            # 路径筛选：从当前结果提取关键路径前缀，按出现次数取前 8 个
+            _prefix_counter: Dict[str, int] = {}
+            for _it in emby_watched:
+                _pf = self._emby_path_prefix(_it.get("path") or "")
+                if _pf:
+                    _prefix_counter[_pf] = _prefix_counter.get(_pf, 0) + 1
+            if _prefix_counter:
+                filter_chips.append({"component": "div", "props": {
+                    "class": "mx-2", "style": "width:1px;height:20px;background:rgba(var(--v-theme-on-surface),0.2);"}})
+                for _pf, _cnt in sorted(_prefix_counter.items(), key=lambda x: -x[1])[:8]:
+                    filter_chips.append(_fchip(f"{_pf} ({_cnt})", "path", _pf, _cur_path == _pf, "deep-purple"))
+            if _has_filter:
+                filter_chips.append({
+                    "component": "VBtn",
+                    "props": {"size": "x-small", "class": "text-none mr-1 mb-1", "variant": "flat",
+                              "color": "error", "prepend-icon": "mdi-filter-off"},
+                    "text": "清除筛选",
+                    "events": {"click": {"api": clear_emby_api, "method": "get"}},
+                })
+
             page.append({
                 "component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2",
                  "prepend-icon": "mdi-eye-check-outline"},
-                "text": f"共 {len(emby_watched)} 个 Emby 资源（已看 {watched_count} 个，久看不看 {unwatched_count} 个）。"
-                        f"勾选后「删除选中」或点行内「删除」即删除媒体库文件；"
-                        + ("同时删除 Emby 媒体库条目（可在设置页关闭联动）。" if self._emby_delete_item else "Emby 媒体库条目保留（联动关闭）。")
-                        + "删除前会复核路径仍在保留区之外。",
+                "text": f"共 {len(emby_watched)} 个 Emby 资源（已看 {watched_count} 个，久不看 {unwatched_count} 个）"
+                        + (f"，当前筛选后 {len(emby_filtered)} 个" if _has_filter else "")
+                        + "。勾选后「删除选中」或点行内「删除」即删除媒体库文件；"
+                        + ("同时删除 Emby 媒体库条目（可在设置页关闭联动）。" if self._emby_delete_item else "Emby 媒体库条目保留（联动关闭）。"),
+            })
+            page.append({
+                "component": "div", "props": {"class": "d-flex flex-wrap align-center mb-2"},
+                "content": [
+                    {"component": "VIcon", "props": {"icon": "mdi-filter-variant", "size": "small", "color": "purple", "class": "mr-1"}},
+                    *filter_chips,
+                ],
             })
             rows = self._emby_watched_rows(
-                emby_watched, selected, toggle_api, delete_api,
+                emby_filtered, selected, toggle_api, delete_api,
             )
-            page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_watched), rows, header_actions=cat_sel("w"), grid=True))
+            page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_filtered), rows, header_actions=cat_sel("w"), grid=True))
 
         # 占位区：无垃圾时分两种情况，必须给用户明确反馈
         if not has_results:
@@ -2326,12 +2389,16 @@ class MediaGarbageCleaner(_PluginBase):
     def _scan_broken_symlinks(self) -> List[Dict[str, Any]]:
         """扫描媒体库中的断链软链接。
 
-        2026-10-05 重写：通过 readlink 获取软链接指向的目标路径，
-        判断目标是否在源目录（下载目录/网盘目录）中实际存在。
-        不再依赖 os.path.exists（网盘掉线会误判），
-        而是判断指向关系：目标路径在已知源目录下且文件不存在才是真断链。
+        判定分为两步，兼顾"不漏报"与"不误报"：
+
+        1) 逐条判定：软链目标不存在即记为候选断链。这里不再因为"目标父目录
+           不存在"就直接放过——源文件被删后整部作品的目录一起消失，是最常见的
+           真断链形态，用父目录存在与否来排除会把这类问题永久掩盖掉。
+        2) 整盘离线保护：按源目录（网盘挂载点/下载目录）分组统计，
+           若某个源目录下的软链几乎同时全部失效（比例 >= 90% 且样本 >= 10），
+           判定为该盘掉线而不是资源被删，整组跳过并写告警日志。
+           这样既能在网盘临时离线时避免整库误报，又能报出零星的真实断链。
         """
-        broken = []
         # 收集所有已知源目录路径（下载目录 + 网盘目录 + 孤儿扫描源目录）
         source_dirs = set()
         for d in self._load_dir_configs():
@@ -2342,6 +2409,20 @@ class MediaGarbageCleaner(_PluginBase):
             if os.path.isdir(extra):
                 source_dirs.add(extra.rstrip("/"))
         source_dirs.update(d.rstrip("/") for d in (self._orphan_scan_source_dirs or []) if d)
+
+        def _root_of(target: str) -> Optional[str]:
+            """取目标路径所属的最长源目录（最精确的挂载点/下载根）；无匹配返回 None。"""
+            hit = None
+            for sd in source_dirs:
+                if target == sd or target.startswith(sd + os.sep):
+                    if hit is None or len(sd) > len(hit):
+                        hit = sd
+            return hit
+
+        # 第一步：逐条收集候选断链，并按源目录统计该目录下的软链总数
+        candidates: List[Dict[str, Any]] = []
+        total_by_root: Dict[str, int] = {}
+        broken_by_root: Dict[str, int] = {}
 
         for lib_dir in self._get_library_dirs():
             if not os.path.isdir(lib_dir):
@@ -2356,7 +2437,6 @@ class MediaGarbageCleaner(_PluginBase):
                     filepath = os.path.join(root, name)
                     if not os.path.islink(filepath):
                         continue
-                    # 获取软链接指向的目标
                     try:
                         target = os.readlink(filepath)
                     except OSError:
@@ -2364,32 +2444,44 @@ class MediaGarbageCleaner(_PluginBase):
                     # 规范化目标路径（可能是相对路径）
                     if not os.path.isabs(target):
                         target = os.path.normpath(os.path.join(os.path.dirname(filepath), target))
-                    # 判断目标是否在已知源目录下
-                    in_source = any(target.startswith(sd) for sd in source_dirs)
-                    # 判断目标是否实际存在
-                    target_exists = os.path.exists(target)
-                    if in_source and not target_exists:
-                        # 源目录下的目标不存在：区分"网盘临时掉线"和"源文件真的删了"
-                        # 如果目标路径的父目录存在（网盘在线），只是文件没了 = 真断链
-                        # 如果父目录也不存在（网盘掉线），跳过不判定
-                        parent_dir = os.path.dirname(target)
-                        if os.path.isdir(parent_dir):
-                            broken.append({
-                                "path": filepath,
-                                "target": target,
-                                "item_type": "broken_symlink",
-                                "source_missing": True,
-                            })
-                        # 父目录不存在 = 网盘掉线，跳过不判定
-                    elif not in_source and not target_exists:
-                        # 目标不在已知源目录且不存在，也判为断链
-                        broken.append({
-                            "path": filepath,
-                            "target": target,
-                            "item_type": "broken_symlink",
-                            "source_missing": False,
-                        })
-                    # 目标存在 = 正常软链接，跳过
+                    src_root = _root_of(target)
+                    if src_root:
+                        total_by_root[src_root] = total_by_root.get(src_root, 0) + 1
+                    # 目标存在 = 正常软链，只需计入总数
+                    if os.path.exists(target):
+                        continue
+                    if src_root:
+                        broken_by_root[src_root] = broken_by_root.get(src_root, 0) + 1
+                    candidates.append({
+                        "path": filepath,
+                        "target": target,
+                        "item_type": "broken_symlink",
+                        "source_missing": bool(src_root),
+                        "_root": src_root or "",
+                    })
+
+        # 第二步：整盘离线保护。某个源目录下软链几乎全灭 → 判定为掉线，整组跳过
+        offline_roots: set = set()
+        for root_dir, broken_cnt in broken_by_root.items():
+            total_cnt = total_by_root.get(root_dir, broken_cnt)
+            if total_cnt >= 10 and broken_cnt / total_cnt >= 0.9:
+                offline_roots.add(root_dir)
+                logger.warning(
+                    f"断链扫描：源目录 {root_dir} 下 {broken_cnt}/{total_cnt} 条软链同时失效，"
+                    f"判定为网盘/磁盘离线而非资源被删，本组跳过不报"
+                )
+
+        broken: List[Dict[str, Any]] = []
+        for item in candidates:
+            root_dir = item.pop("_root", "")
+            if root_dir and root_dir in offline_roots:
+                continue
+            broken.append(item)
+
+        logger.info(
+            f"断链扫描完成：候选 {len(candidates)} 条，"
+            f"离线盘跳过 {len(candidates) - len(broken)} 条，最终命中 {len(broken)} 条"
+        )
         return broken
 
     def _scan_hardlinks(self) -> List[Dict[str, Any]]:
@@ -3635,7 +3727,8 @@ class MediaGarbageCleaner(_PluginBase):
         """返回当前可见（页面展示的）项目的 key，顺序与 get_page 渲染完全一致。
 
         key 采用「分类前缀:原始下标」，原始下标始终指向未筛选结果的前 100 条，
-        因此分类视图只影响"显示哪些区块"，不会改变 key 与项目的对应关系，杜绝删错项。
+        因此筛选只影响"显示哪些"，不会改变 key 与项目的对应关系，杜绝删错项。
+        Emby 分类额外叠加已看/久不看/电影/剧集/路径筛选，保证「全选」只选可见项。
         """
         mapping = (("broken_symlinks", "b"), ("hardlinks", "h"), ("duplicates", "d"), ("empty_dirs", "e"), ("orphan_streams", "s"), ("failed_transfers", "f"), ("untransferred", "u"),
                    ("library_entity", "l"), ("download_duplicate_of_entity", "r"), ("zero_byte", "z"), ("orphan_media_dir", "o"), ("emby_watched", "w"))
@@ -3645,8 +3738,88 @@ class MediaGarbageCleaner(_PluginBase):
         for cat, prefix in mapping:
             items = (self._scan_results or {}).get(cat, [])
             for i in range(min(100, len(items))):
+                if prefix == "w" and not self._emby_match(items[i]):
+                    continue
                 keys.append(f"{prefix}:{i}")
         return keys
+
+    # ==================== Emby 细分筛选 ====================
+
+    @staticmethod
+    def _emby_status_of(item: Dict[str, Any]) -> str:
+        """取 Emby 条目的观看状态：watched(已看) / unwatched(久不看)。"""
+        return "watched" if str(item.get("reason") or "") == "已看" else "unwatched"
+
+    @staticmethod
+    def _emby_path_prefix(path: str) -> str:
+        """从资源路径提取关键路径前缀（最多三级目录），用于路径筛选按钮。
+
+        例如 /media/tv/国产剧/红楼梦 (1987)/S01E01.mkv → /media/tv/国产剧
+        只取前三级，避免把完整长路径塞进筛选按钮。
+        """
+        if not path:
+            return ""
+        parts = [p for p in str(path).strip("/").split("/") if p]
+        if not parts:
+            return ""
+        dirs = parts[:-1] if len(parts) > 1 else parts
+        return "/" + "/".join(dirs[:3])
+
+    def _emby_match(self, item: Dict[str, Any]) -> bool:
+        """判断某条 Emby 资源是否满足当前 Emby 筛选条件（空条件视为全部）。"""
+        f = self._emby_filter or {}
+        status = str(f.get("emby_status") or "")
+        itype = str(f.get("emby_type") or "")
+        path = str(f.get("emby_path") or "")
+        if status and self._emby_status_of(item) != status:
+            return False
+        if itype and str(item.get("type") or "") != itype:
+            return False
+        if path:
+            p = str(item.get("path") or "")
+            if not (p == path or p.startswith(path.rstrip("/") + "/")):
+                return False
+        return True
+
+    def _emby_filtered(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """返回满足当前筛选的 Emby 条目，并为每条注入原始下标 `_idx`。
+
+        `_idx` 始终指向未筛选结果中的位置，渲染 key 与删除定位都基于它，
+        因此筛选只改变"显示哪些"，不会让勾选与待删项目错位。
+        """
+        out: List[Dict[str, Any]] = []
+        for i, it in enumerate(items[:100]):
+            if self._emby_match(it):
+                merged = dict(it)
+                merged["_idx"] = i
+                out.append(merged)
+        return out
+
+    def _emby_filter_active(self) -> bool:
+        """判断当前是否存在任何 Emby 细分筛选。"""
+        f = self._emby_filter or {}
+        return bool(f.get("emby_status") or f.get("emby_type") or f.get("emby_path"))
+
+    def _filter_emby(self, key: str = "", value: str = "") -> dict:
+        """切换 Emby 筛选：status / type / path；再次点击同值即取消。
+
+        切换后清空已选中项目——筛选后不可见的已选项若残留，会导致删除范围
+        超出用户当前看到的范围。
+        """
+        field = {"status": "emby_status", "type": "emby_type", "path": "emby_path"}.get(str(key or ""))
+        if not field:
+            return {"success": False, "message": "无效的筛选类型"}
+        val = str(value or "").strip()
+        f = dict(self._emby_filter or {})
+        if val and str(f.get(field) or "") == val:
+            f[field] = ""  # 再次点击同值取消
+        else:
+            f[field] = val
+        self._emby_filter = f
+        self.save_data("emby_filter", self._emby_filter)
+        # 切换筛选清空选中，避免删除到当前不可见的条目
+        self._selected = {}
+        return {"success": True, "emby_filter": self._emby_filter}
 
     # ==================== 分类视图筛选 ====================
 
