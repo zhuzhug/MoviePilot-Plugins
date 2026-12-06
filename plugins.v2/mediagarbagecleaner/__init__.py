@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.16.1"
+    plugin_version = "1.16.2"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -1298,25 +1298,44 @@ class MediaGarbageCleaner(_PluginBase):
         _notice = self._notice_alert()
         if _notice:
             top_blocks.append(_notice)
-        top_blocks.extend([
-            {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2"},
-             "text": "扫描 12 类可清理项（含 Emby 已看/久不看联动）：勾选后「删除选中」清理勾选部分，或「全部删除」一次清完；删除后自动刷新并推送通知。"},
-            {"component": "VAlert", "props": {"type": "success", "variant": "tonal", "density": "compact", "class": "mb-2",
-             "prepend-icon": "mdi-shield-lock-outline"},
-             "text": "保护：命中「勿删/保种/契约」等标记的路径不扫描不删除；下载器仍在做种或下载的文件不会列为未整理资源；未整理资源删除前反查整理记录；下载库冗余要求媒体库实体副本确实存在才放行；孤儿目录删除前复核确无有效视频；删除走回收站可恢复（可在设置页关闭）。"},
-        ])
+        # 说明区收敛：只保留一行操作提示 + 折叠的扫描范围说明，
+        # 避免大段文字长期占据详情页上半屏。
+        top_blocks.append({
+            "component": "div",
+            "props": {"class": "d-flex align-center flex-wrap mb-1"},
+            "content": [
+                {"component": "VIcon", "props": {"icon": "mdi-information-outline", "size": "x-small", "color": "info", "class": "mr-1"}},
+                {"component": "span", "props": {"class": "text-caption text-medium-emphasis"},
+                 "text": "勾选后「删除选中」或「全部删除」；点下方分类 chip 可只看该类"},
+            ],
+        })
+        # 保护规则：折叠展示，默认收起
+        top_blocks.append({
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion", "class": "mb-1"},
+            "content": [{
+                "component": "VExpansionPanel",
+                "content": [
+                    {"component": "VExpansionPanelTitle", "props": {"class": "text-caption py-1"},
+                     "content": [{"component": "VIcon", "props": {"icon": "mdi-shield-lock-outline", "size": "x-small", "color": "success", "class": "mr-1"}},
+                                 {"component": "span", "text": "保护规则与扫描范围（点击展开）"}]},
+                    {"component": "VExpansionPanelText", "content": [
+                        {"component": "div", "props": {"class": "text-caption text-medium-emphasis"},
+                         "text": "扫描 12 类：断链 / 硬链 / 重复 / 空目录 / 失败记录 / 孤儿 strm / 未整理 / 库内实体 / 下载库冗余 / 零字节 / 孤儿目录 / Emby已看。删除后自动刷新并推送通知。"},
+                        {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1"},
+                         "text": "保护：命中「勿删/保种/契约」等标记的路径不扫描不删；做种或下载中的文件不算未整理；未整理删除前反查整理记录；下载库冗余需媒体库实体副本存在；孤儿目录删除前复核无有效视频；删除默认走回收站可恢复。"},
+                    ]},
+                ],
+            }],
+        })
         if has_results:
+            # 扫描结果一行汇总（替换原先独立的大段提示）
+            _zero_hint = ""
             if zero_titles:
-                if len(zero_titles) <= 5:
-                    zero_note = "、".join(zero_titles) + " 均为 0"
-                else:
-                    zero_note = "、".join(zero_titles[:5]) + f" 等 {len(zero_titles)} 类均为 0"
-            else:
-                zero_note = "12 类全部有可清理项"
+                _zero_hint = f"｜{'、'.join(zero_titles[:3])}{' 等' if len(zero_titles) > 3 else ''} 为 0"
             top_blocks.append({
-                "component": "VAlert", "props": {"type": "warning", "variant": "tonal", "density": "compact", "class": "mb-2",
-                 "prepend-icon": "mdi-alert-circle-outline"},
-                "text": f"扫描完成：发现可清理项 {total} 项｜{zero_note}",
+                "component": "div", "props": {"class": "text-caption text-medium-emphasis mb-1"},
+                "text": f"扫描完成：{total} 项可清理{_zero_hint}",
             })
             # 统计 chip 行：紧凑展示，点击只看该类
             if stat_chips:
@@ -1550,12 +1569,9 @@ class MediaGarbageCleaner(_PluginBase):
                 })
 
             page.append({
-                "component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2",
-                 "prepend-icon": "mdi-eye-check-outline"},
-                "text": f"共 {len(emby_watched)} 个 Emby 资源（已看 {watched_count} 个，久不看 {unwatched_count} 个）"
-                        + (f"，当前筛选后 {len(emby_filtered)} 个" if _has_filter else "")
-                        + "。勾选后「删除选中」或点行内「删除」即删除媒体库文件；"
-                        + ("同时删除 Emby 媒体库条目（可在设置页关闭联动）。" if self._emby_delete_item else "Emby 媒体库条目保留（联动关闭）。"),
+                "component": "div", "props": {"class": "text-caption text-medium-emphasis mb-1"},
+                "text": f"Emby 共 {len(emby_watched)} 个（已看 {watched_count} / 久不看 {unwatched_count}）"
+                        + (f"，筛选后 {len(emby_filtered)} 个" if _has_filter else ""),
             })
             page.append({
                 "component": "div", "props": {"class": "d-flex flex-wrap align-center mb-2"},
@@ -3803,12 +3819,19 @@ class MediaGarbageCleaner(_PluginBase):
     def _filter_emby(self, key: str = "", value: str = "") -> dict:
         """切换 Emby 筛选：status / type / path；再次点击同值即取消。
 
+        传入空 key 表示「清除全部筛选」（页面上的「清除筛选」按钮走这条分支）。
         切换后清空已选中项目——筛选后不可见的已选项若残留，会导致删除范围
         超出用户当前看到的范围。
         """
         field = {"status": "emby_status", "type": "emby_type", "path": "emby_path"}.get(str(key or ""))
+        # 空 key = 清除全部筛选
         if not field:
-            return {"success": False, "message": "无效的筛选类型"}
+            if str(key or "").strip():
+                return {"success": False, "message": "无效的筛选类型"}
+            self._emby_filter = {}
+            self.save_data("emby_filter", self._emby_filter)
+            self._selected = {}
+            return {"success": True, "emby_filter": self._emby_filter}
         val = str(value or "").strip()
         f = dict(self._emby_filter or {})
         if val and str(f.get(field) or "") == val:
