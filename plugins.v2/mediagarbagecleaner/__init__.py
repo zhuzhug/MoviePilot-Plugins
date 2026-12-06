@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.15.0"
+    plugin_version = "1.15.2"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -74,6 +74,7 @@ class MediaGarbageCleaner(_PluginBase):
     _delete_item_confirmed: bool = False  # 单条删除确认令牌（一次性）
     _linked_cleanup: bool = True  # 联动删除开关：删除时同步清理刮削残留/转移记录/发送删除事件/清空目录
     _last_notice: Optional[Dict[str, Any]] = None  # 最近一次删除结果提示（页面顶部可见提示条）
+    _category_filter: str = ""  # 分类视图筛选（空=显示全部；b/h/d/e/f/s/u/l/r/z/o/w 只显示该分类）
 
     def init_plugin(self, config: dict = None) -> None:
         """根据插件配置初始化运行状态。"""
@@ -85,6 +86,7 @@ class MediaGarbageCleaner(_PluginBase):
         self._pending_delete = None
         self._delete_item_confirmed = False
         self._last_notice = self.get_data("last_notice") or None
+        self._category_filter = ""
         self._untransfer_scan_enabled = False
         self._untransfer_exclude_dirs = []
         self._untransfer_exclude_keywords = ""
@@ -205,6 +207,7 @@ class MediaGarbageCleaner(_PluginBase):
             {"path": "/delete_all", "endpoint": self._delete_all, "methods": ["POST"], "summary": "删除所有垃圾项", "auth": "bear"},
             {"path": "/toggle_select", "endpoint": self._toggle_select, "methods": ["POST"], "summary": "切换选中状态", "auth": "bear"},
             {"path": "/select_clear", "endpoint": self._select_clear, "methods": ["GET"], "summary": "清空所有选中", "auth": "bear"},
+            {"path": "/filter_category", "endpoint": self._filter_category, "methods": ["GET"], "summary": "切换分类视图（只看某一类/恢复全部）", "auth": "bear"},
             {"path": "/select_category", "endpoint": self._select_category, "methods": ["GET"], "summary": "按分类全选/反选可见项目", "auth": "bear"},
             {"path": "/batch_delete_selected", "endpoint": self._batch_delete_selected, "methods": ["POST"], "summary": "删除已选中的项目", "auth": "bear"},
             {"path": "/request_delete", "endpoint": self._request_delete, "methods": ["GET"], "summary": "发起删除请求（可一次确认直接执行）", "auth": "bear"},
@@ -590,34 +593,36 @@ class MediaGarbageCleaner(_PluginBase):
         return result
 
     @staticmethod
-    def _stat_card(title: str, value: str, icon: str, color: str, subtitle: str) -> dict:
-        """对齐 MP 运维助手 的 _status_card 风格。"""
-        # 有内容时加 badge 圆点提示
-        icon_node: dict = {"component": "VIcon", "props": {"icon": icon, "size": "28"}}
-        try:
-            if int(value) > 0:
-                icon_node = {
-                    "component": "VBadge", "props": {"modelValue": True, "color": "error", "dot": True, "offsetX": 4, "offsetY": 4},
-                    "content": [icon_node],
-                }
-        except (ValueError, TypeError):
-            pass
-        return {
-            "component": "VCol", "props": {"cols": 6, "md": 3},
-            "content": [{
-                "component": "VCard", "props": {"variant": "tonal", "color": color, "class": "h-100 mb-4"},
-                "content": [{
-                    "component": "VCardText", "content": [
-                        {"component": "div", "props": {"class": "d-flex align-center justify-space-between mb-2"}, "content": [
-                            {"component": "div", "props": {"class": "text-caption"}, "text": title},
-                            icon_node,
-                        ]},
-                        {"component": "div", "props": {"class": "text-h5 font-weight-bold"}, "text": value},
-                        {"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1"}, "text": subtitle},
-                    ]
-                }]
-            }]
+    def _stat_card(title: str, value: str, icon: str, color: str, subtitle: str,
+                   filter_api: str = "", prefix: str = "", active: bool = False) -> dict:
+        """紧凑统计 chip：图标 + 名称 + 数量，点击可只看该类（替代原先的大卡片）。
+
+        比大卡片节省大量纵向空间，12 类可在一两行内排完。
+        传入 filter_api 与 prefix 时成为可点击的筛选按钮；active 表示当前已选中该类。
+        """
+        chip_props: Dict[str, Any] = {
+            "size": "small",
+            "variant": "flat" if active else "tonal",
+            "color": color,
+            "prepend-icon": icon,
+            "class": "text-none mr-1 mb-1",
         }
+        node: Dict[str, Any] = {
+            "component": "VBtn",
+            "props": chip_props,
+            "content": [
+                {"component": "span", "text": title},
+                {"component": "VChip", "props": {
+                    "size": "x-small", "variant": "text", "color": "white", "class": "ml-2 px-1",
+                }, "text": value},
+            ],
+        }
+        if filter_api and prefix:
+            node["events"] = {"click": {"api": filter_api, "method": "get",
+                                        "params": {"category": prefix}}}
+            # 悬停提示说明用途
+            node["props"]["title"] = f"{title}：{subtitle}（点击只看该类，再点恢复全部）"
+        return node
 
     @staticmethod
     def _action_button(text: str, icon: str, color: str, api: str, method: str = "post", disabled: bool = False) -> dict:
@@ -1256,24 +1261,32 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 统计口径：只显示数量大于 0 的类别卡片
         stat_defs = [
-            ("断链软链接", "broken_symlinks", "mdi-link-variant-off", "error", "指向已丢失的目标"),
-            ("硬链接", "hardlinks", "mdi-link-variant", "secondary", "可清理的冗余硬链"),
-            ("重复文件", "duplicates", "mdi-file-compare", "deep-purple", "内容相同的独立副本"),
-            ("空目录", "empty_dirs", "mdi-folder-remove-outline", "warning", "无内容的目录"),
-            ("失败整理记录", "failed_transfers", "mdi-alert-circle-outline", "info", "整理失败的记录"),
-            ("孤儿 strm", "orphan_streams", "mdi-cloud-off", "deep-orange", "源目录已删除"),
-            ("未整理资源", "untransferred", "mdi-download-off", "cyan", "下载目录中未入库"),
-            ("零字节文件", "zero_byte", "mdi-file-remove-outline", "lime", "无内容残留"),
-            ("库内实体文件", "library_entity", "mdi-file-video-outline", "teal", "直接占库空间"),
-            ("下载库冗余", "download_duplicate_of_entity", "mdi-file-tray-arrow-up-outline", "light-green", "库内已有实体副本"),
-            ("孤儿媒体目录", "orphan_media_dir", "mdi-folder-account-off-outline", "orange", "只剩刮削元数据"),
-            ("Emby已看/久不看", "emby_watched", "mdi-eye-check-outline", "purple", "媒体服务器观看联动"),
+            ("断链软链接", "broken_symlinks", "b", "mdi-link-variant-off", "error", "指向已丢失的目标"),
+            ("硬链接", "hardlinks", "h", "mdi-link-variant", "secondary", "可清理的冗余硬链"),
+            ("重复文件", "duplicates", "d", "mdi-file-compare", "deep-purple", "内容相同的独立副本"),
+            ("空目录", "empty_dirs", "e", "mdi-folder-remove-outline", "warning", "无内容的目录"),
+            ("失败整理记录", "failed_transfers", "f", "mdi-alert-circle-outline", "info", "整理失败的记录"),
+            ("孤儿 strm", "orphan_streams", "s", "mdi-cloud-off", "deep-orange", "源目录已删除"),
+            ("未整理资源", "untransferred", "u", "mdi-download-off", "cyan", "下载目录中未入库"),
+            ("零字节文件", "zero_byte", "z", "mdi-file-remove-outline", "lime", "无内容残留"),
+            ("库内实体文件", "library_entity", "l", "mdi-file-video-outline", "teal", "直接占库空间"),
+            ("下载库冗余", "download_duplicate_of_entity", "r", "mdi-file-tray-arrow-up-outline", "light-green", "库内已有实体副本"),
+            ("孤儿媒体目录", "orphan_media_dir", "o", "mdi-folder-account-off-outline", "orange", "只剩刮削元数据"),
+            ("Emby已看/久不看", "emby_watched", "w", "mdi-eye-check-outline", "purple", "媒体服务器观看联动"),
         ]
-        nonzero_cards: List[dict] = []
+        # 统计 chip：紧凑展示，点击可只看该类，再点恢复全部
+        filter_api = f"plugin/MediaGarbageCleaner/filter_category?token={api_token}"
+        show_all_api = f"plugin/MediaGarbageCleaner/filter_category?category=&token={api_token}"
+        stat_chips: List[dict] = []
         zero_titles: List[str] = []
-        for _title, _key, _icon, _color, _subtitle in stat_defs:
-            if summary.get(_key, 0):
-                nonzero_cards.append(self._stat_card(_title, str(summary.get(_key, 0)), _icon, _color, _subtitle))
+        for _title, _key, _prefix, _icon, _color, _subtitle in stat_defs:
+            _cnt = summary.get(_key, 0)
+            if _cnt:
+                stat_chips.append(self._stat_card(
+                    _title, str(_cnt), _icon, _color, _subtitle,
+                    filter_api=filter_api, prefix=_prefix,
+                    active=(self._category_filter == _prefix),
+                ))
             else:
                 zero_titles.append(_title)
 
@@ -1302,14 +1315,43 @@ class MediaGarbageCleaner(_PluginBase):
                  "prepend-icon": "mdi-alert-circle-outline"},
                 "text": f"扫描完成：发现可清理项 {total} 项｜{zero_note}",
             })
-            for i in range(0, len(nonzero_cards), 4):
-                top_blocks.append({"component": "VRow", "content": nonzero_cards[i:i + 4]})
+            # 统计 chip 行：紧凑展示，点击只看该类
+            if stat_chips:
+                top_blocks.append({
+                    "component": "div", "props": {"class": "d-flex flex-wrap align-center mb-1"},
+                    "content": stat_chips,
+                })
+            # 分类视图提示：显示当前只看哪一类，并提供一键恢复
+            if self._category_filter:
+                _cur_title = next((t for t, _k, p, *_ in stat_defs if p == self._category_filter), "")
+                top_blocks.append({
+                    "component": "VAlert",
+                    "props": {"type": "info", "variant": "tonal", "density": "compact",
+                              "class": "mb-2", "prepend-icon": "mdi-filter-variant"},
+                    "content": [{
+                        "component": "div", "props": {"class": "d-flex align-center flex-wrap"},
+                        "content": [
+                            {"component": "span", "text": f"当前只看：{_cur_title}"},
+                            {"component": "VSpacer"},
+                            {"component": "VBtn", "props": {
+                                "size": "x-small", "variant": "flat", "color": "info",
+                                "class": "text-none", "prepend-icon": "mdi-filter-off",
+                            }, "text": "显示全部",
+                             "events": {"click": {"api": show_all_api, "method": "get"}}},
+                        ],
+                    }],
+                })
 
         page: List[dict] = head_alerts + top_blocks + [
             {"component": "VRow", "content": [
                 self._action_button("开始扫描", "mdi-magnify-scan", "primary", scan_api, method="get"),
                 self._action_button(f"删除选中 ({selected_count})" if selected_count else "删除选中", "mdi-delete", "error", request_selected_api, method="get", disabled=selected_count == 0),
-                self._action_button(f"全部删除 ({total})" if total else "全部删除", "mdi-delete-alert", "error", request_all_api, method="get", disabled=not has_results),
+                # 分类视图下禁用「全部删除」：此时页面只展示一类，用户看不到其它类，
+                # 若仍可一键删全部极易造成误删。恢复全部视图后按钮自动可用。
+                self._action_button(
+                    (f"全部删除 ({total})" if total else "全部删除") if not self._category_filter else "全部删除（请先显示全部）",
+                    "mdi-delete-alert", "error", request_all_api, method="get",
+                    disabled=(not has_results) or bool(self._category_filter)),
                 self._action_button("清空选择", "mdi-close-circle", "grey", select_clear_api, method="get", disabled=selected_count == 0),
             ]},
             {"component": "VRow", "content": [
@@ -1318,7 +1360,7 @@ class MediaGarbageCleaner(_PluginBase):
         ]
 
         # 断链软链接（按父目录分组）
-        if broken:
+        if broken and self._cat_visible("b"):
             rows = self._grouped_rows(
                 broken, "b", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"目标：{item.get('target', '')}" if item.get("target") else "",
@@ -1328,7 +1370,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 硬链接（按父目录分组）
         hardlinks = results.get("hardlinks", [])
-        if hardlinks:
+        if hardlinks and self._cat_visible("h"):
             rows = self._grouped_rows(
                 hardlinks, "h", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"inode {item.get('inode', '')}｜共 {item.get('link_count', 1)} 个链接" + (f"（含 {count} 项）" if count > 1 else ""),
@@ -1338,7 +1380,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 重复文件（按父目录分组）
         duplicates = results.get("duplicates", [])
-        if duplicates:
+        if duplicates and self._cat_visible("d"):
             rows = self._grouped_rows(
                 duplicates, "d", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"同组共 {item.get('group_count', 1)} 份{'｜含 ' + str(count) + ' 项' if count > 1 else ''}{'｜建议保留' if item.get('keep') else '｜可清理'}",
@@ -1347,7 +1389,7 @@ class MediaGarbageCleaner(_PluginBase):
             page.append(self._section_card("重复文件（内容相同）", "mdi-file-compare", "deep-purple", len(duplicates), rows, header_actions=cat_sel("d")))
 
         # 空目录（按父目录分组）
-        if empty:
+        if empty and self._cat_visible("e"):
             rows = self._grouped_rows(
                 empty, "e", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"含 {count} 个空目录" if count > 1 else "",
@@ -1356,7 +1398,7 @@ class MediaGarbageCleaner(_PluginBase):
             page.append(self._section_card("空目录", "mdi-folder-remove-outline", "warning", len(empty), rows, header_actions=cat_sel("e")))
 
         # 失败整理记录（按作品名分组）
-        if failed:
+        if failed and self._cat_visible("f"):
             rows = self._grouped_rows(
                 failed, "f", selected, toggle_api, delete_api,
                 path_key="src", title_key="title",
@@ -1367,7 +1409,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 孤儿 strm（按父目录分组）
         orphans = results.get("orphan_streams", [])
-        if orphans:
+        if orphans and self._cat_visible("s"):
             rows = self._grouped_rows(
                 orphans, "s", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"网盘: {item.get('disk', '')}{'（+ ' + str(count) + ' 个）' if count > 1 else ''}",
@@ -1377,7 +1419,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 下载目录未整理资源（按父目录分组）
         untransferred = results.get("untransferred", [])
-        if untransferred:
+        if untransferred and self._cat_visible("u"):
             rows = self._grouped_rows(
                 untransferred, "u", selected, toggle_api, delete_api,
                 subtitle_fn=lambda item, count: f"目录: {item.get('parent', '')}｜大小: {self._format_size(item.get('size', 0))}{'（+ ' + str(count) + ' 个）' if count > 1 else ''}",
@@ -1387,7 +1429,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 媒体库实体文件（非软链，直接占库空间）
         library_entity = results.get("library_entity", [])
-        if library_entity:
+        if library_entity and self._cat_visible("l"):
             total_entity_size = self._format_size(self._sum_items_size([{"path": i.get("path", "")} for i in library_entity]))
             page.append({
                 "component": "VAlert", "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mb-2"},
@@ -1402,7 +1444,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 下载库冗余（媒体库已有实体副本）
         download_dup = results.get("download_duplicate_of_entity", [])
-        if download_dup:
+        if download_dup and self._cat_visible("r"):
             total_dup_size = self._format_size(self._sum_items_size([{"path": i.get("path", "")} for i in download_dup]))
             page.append({
                 "component": "VAlert", "props": {"type": "success", "variant": "tonal", "density": "compact", "class": "mb-2"},
@@ -1417,7 +1459,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 零字节文件（按父目录分组）
         zero_byte = results.get("zero_byte", [])
-        if zero_byte:
+        if zero_byte and self._cat_visible("z"):
             page.append({
                 "component": "VAlert", "props": {"type": "success", "variant": "tonal", "density": "compact", "class": "mb-2"},
                 "text": f"共 {len(zero_byte)} 个零字节文件，不占用空间也不含内容，是最可以无条件清理的一类。删除前会复核文件仍为空。",
@@ -1431,7 +1473,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # 孤儿媒体目录（只剩刮削元数据）—— 独立渲染，展开后显示文件清单和对应源文件
         orphan_media_dir = results.get("orphan_media_dir", [])
-        if orphan_media_dir:
+        if orphan_media_dir and self._cat_visible("o"):
             total_omd_size = self._format_size(self._sum_items_size([{"type": "orphan_media_dir", "path": i.get("path", "")} for i in orphan_media_dir]))
             stale_note = ""
             if any(not i.get("files") for i in orphan_media_dir):
@@ -1448,7 +1490,7 @@ class MediaGarbageCleaner(_PluginBase):
 
         # Emby 已看/久不看资源（带封面，多选一键删除）
         emby_watched = results.get("emby_watched", [])
-        if emby_watched:
+        if emby_watched and self._cat_visible("w"):
             watched_count = sum(1 for i in emby_watched if i.get("reason") == "已看")
             unwatched_count = len(emby_watched) - watched_count
             page.append({
@@ -3561,11 +3603,39 @@ class MediaGarbageCleaner(_PluginBase):
         self._selected = {}
         return {"success": True, "selected": 0}
 
-    def _visible_keys(self, category: Optional[str] = None) -> List[str]:
-        """返回当前可见（页面展示的）项目的 key，顺序与 get_page 渲染一致。
+    _CATEGORY_PREFIXES = ("b", "h", "d", "e", "f", "s", "u", "l", "r", "z", "o", "w")
 
-        页面每类最多展示前 100 条，key 形如 b:<i> / h:<i> / e:<i> / f:<i>。
-        category 为 None 时返回所有分类。category 取值：b/h/e/f。
+    def _cat_visible(self, prefix: str) -> bool:
+        """判断某个分类区块在当前分类视图下是否应显示。
+
+        未设置筛选时全部显示；设置后只显示对应分类。
+        分类视图只影响"显示哪些区块"，不改变各分类内部顺序与下标，
+        因此选中 key 与删除定位不受影响，不会出现选错/删错。
+        """
+        return not self._category_filter or self._category_filter == prefix
+
+    def _filter_category(self, category: str = "") -> dict:
+        """切换分类视图：传入分类前缀只看该类，传入空或再次点击同类则恢复全部。
+
+        切换时清空已选中项目，避免"只在 A 类勾选、切到 B 类后误删 A 类"的问题。
+        """
+        cat = str(category or "").strip().lower()
+        if cat and cat not in self._CATEGORY_PREFIXES:
+            return {"success": False, "message": "无效的分类"}
+        # 再次点击同一分类 = 取消筛选
+        if cat and cat == self._category_filter:
+            self._category_filter = ""
+        else:
+            self._category_filter = cat
+        # 切换视图清空选中：筛选后不可见的已选项若残留，会导致删除范围超出预期
+        self._selected = {}
+        return {"success": True, "category_filter": self._category_filter}
+
+    def _visible_keys(self, category: Optional[str] = None) -> List[str]:
+        """返回当前可见（页面展示的）项目的 key，顺序与 get_page 渲染完全一致。
+
+        key 采用「分类前缀:原始下标」，原始下标始终指向未筛选结果的前 100 条，
+        因此分类视图只影响"显示哪些区块"，不会改变 key 与项目的对应关系，杜绝删错项。
         """
         mapping = (("broken_symlinks", "b"), ("hardlinks", "h"), ("duplicates", "d"), ("empty_dirs", "e"), ("orphan_streams", "s"), ("failed_transfers", "f"), ("untransferred", "u"),
                    ("library_entity", "l"), ("download_duplicate_of_entity", "r"), ("zero_byte", "z"), ("orphan_media_dir", "o"), ("emby_watched", "w"))
@@ -3573,9 +3643,12 @@ class MediaGarbageCleaner(_PluginBase):
             mapping = [m for m in mapping if m[1] == category]
         keys: List[str] = []
         for cat, prefix in mapping:
-            for i in range(min(100, len((self._scan_results or {}).get(cat, [])))):
+            items = (self._scan_results or {}).get(cat, [])
+            for i in range(min(100, len(items))):
                 keys.append(f"{prefix}:{i}")
         return keys
+
+    # ==================== 分类视图筛选 ====================
 
     def _select_category(self, category: str = None, mode: str = "all") -> dict:
         """按分类全选/反选当前可见项目（每类独立，不互相干扰）。
