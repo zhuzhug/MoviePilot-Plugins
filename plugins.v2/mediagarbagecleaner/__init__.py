@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除；监听媒体库目录删除事件（文件系统事件实时捕捉 + 每日轮询兜底），自动回溯整理记录一对一清理下载源文件、种子、刮削残留与空目录。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.18.1"
+    plugin_version = "1.18.2"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -720,25 +720,46 @@ class MediaGarbageCleaner(_PluginBase):
     @staticmethod
     def _section_card(title: str, icon: str, color: str, count: int, rows: Optional[List[dict]],
                       header_actions: Optional[List[dict]] = None, grid: bool = False,
-                      title_suffix: Optional[dict] = None) -> dict:
+                      title_suffix: Optional[dict] = None,
+                      right_fixed: Optional[dict] = None) -> dict:
         """带图标标题与计数 chip 的分类卡片。header_actions 为卡片标题右侧的紧凑按钮（如按分类全选/反选）。
 
         grid 为 True 时 rows 按 VRow/VCol 响应式网格渲染（每行多列），
         用于 Emby 观看联动等横排卡片布局，避免竖排列表浪费空间。
-        title_suffix 为紧跟在标题文字右侧的额外组件（如 Emby 搜索入口）。
+        title_suffix 为紧跟标题文字的组件（随标题流式排布，可被折叠省略）。
+        right_fixed 为**固定在标题行最右侧**的组件（如搜索框）：标题与中间动作
+        都被限制在左侧弹性区并可被省略截断，右侧组件永远不被挤到下一行。
         """
-        header_content = [
+        left_parts: List[dict] = [
             {"component": "VIcon", "props": {"icon": icon, "color": color, "class": "mr-2", "size": "small"}},
-            {"component": "span", "text": title},
+            # 标题用省略号截断，保证右侧固定组件有位置
+            {"component": "span", "props": {
+                "class": "text-truncate",
+                "style": "min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;",
+            }, "text": title},
         ]
         if title_suffix:
-            header_content.append(title_suffix)
-        header_content.append({"component": "VSpacer"})
+            left_parts.append(title_suffix)
         if header_actions:
-            header_content.extend(header_actions)
-        header_content.append(
-            {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": color}, "text": f"{count} 项"}
+            left_parts.extend(header_actions)
+        left_parts.append(
+            {"component": "VChip", "props": {"size": "small", "variant": "tonal", "color": color,
+                                             "class": "ml-2 flex-shrink-0"}, "text": f"{count} 项"}
         )
+        if right_fixed:
+            # 左区可收缩省略，右区固定不换行
+            header_content = [
+                {"component": "div", "props": {
+                    "class": "d-flex align-center flex-grow-1",
+                    "style": "min-width: 0; overflow: hidden; flex-wrap: nowrap;",
+                }, "content": left_parts},
+                {"component": "div", "props": {
+                    "class": "d-flex align-center flex-shrink-0 ml-2",
+                    "style": "flex-wrap: nowrap;",
+                }, "content": [right_fixed]},
+            ]
+        else:
+            header_content = left_parts
         if rows:
             if grid:
                 # 横排网格：每项一个 VCol（响应式 12/6/4/3 列，一行可容纳多个卡片）
@@ -1798,11 +1819,12 @@ class MediaGarbageCleaner(_PluginBase):
                 _pf = self._emby_path_prefix(_it.get("path") or "")
                 if _pf:
                     _prefix_counter[_pf] = _prefix_counter.get(_pf, 0) + 1
+            _path_chips: List[dict] = []
             if _prefix_counter:
-                filter_chips.append({"component": "div", "props": {
+                _path_chips.append({"component": "div", "props": {
                     "class": "mx-2", "style": "width:1px;height:20px;background:rgba(var(--v-theme-on-surface),0.2);"}})
                 for _pf, _cnt in sorted(_prefix_counter.items(), key=lambda x: -x[1])[:8]:
-                    filter_chips.append(_fchip(f"{_pf} ({_cnt})", "path", _pf, _cur_path == _pf, "deep-purple"))
+                    _path_chips.append(_fchip(f"{_pf} ({_cnt})", "path", _pf, _cur_path == _pf, "deep-purple"))
             if _has_filter:
                 filter_chips.append({
                     "component": "VBtn",
@@ -1811,6 +1833,48 @@ class MediaGarbageCleaner(_PluginBase):
                     "text": "清除筛选",
                     "events": {"click": {"api": clear_emby_api, "method": "get"}},
                 })
+            # 路径按钮数量多时折叠，避免把右侧搜索框挤到下一行；当前选中的路径始终外显
+            _MAX_PATH_CHIPS = 3
+            _visible_path_chips: List[dict] = []
+            _folded_path_chips: List[dict] = []
+            _sep_seen = False
+            _cnt_path = 0
+            for _pc in _path_chips:
+                if "events" not in _pc:
+                    # 分隔线：仅在后面确实有外显路径按钮时才加
+                    if not _sep_seen:
+                        _visible_path_chips.append(_pc)
+                        _sep_seen = True
+                    continue
+                _is_cur = _cur_path and _cur_path in json.dumps(_pc, ensure_ascii=False)
+                if _cnt_path < _MAX_PATH_CHIPS or _is_cur:
+                    _visible_path_chips.append(_pc)
+                else:
+                    _folded_path_chips.append(_pc)
+                _cnt_path += 1
+            if not any("events" in _pc for _pc in _visible_path_chips):
+                # 没有外显路径按钮时去掉悬空分隔线
+                _visible_path_chips = []
+            if _folded_path_chips:
+                _folded_path_chips.insert(0, {
+                    "component": "div", "props": {"class": "text-caption text-medium-emphasis mr-1"},
+                    "text": f"更多路径（{len(_folded_path_chips)}）:",
+                })
+                filter_chips.append({
+                    "component": "VMenu",
+                    "props": {"location": "bottom start"},
+                    "slots": {"activator": [{
+                        "component": "VBtn",
+                        "props": {"size": "x-small", "variant": "tonal", "color": "grey-darken-1",
+                                  "class": "text-none mr-1 mb-1", "prepend-icon": "mdi-dots-horizontal"},
+                        "text": f"更多路径 {len(_folded_path_chips)}",
+                    }], "default": [{
+                        "component": "VCard",
+                        "props": {"class": "pa-2", "style": "max-width: 420px;"},
+                        "content": [{"component": "div", "props": {"class": "d-flex flex-wrap"}, "content": _folded_path_chips}],
+                    }]},
+                })
+            filter_chips.extend(_visible_path_chips)
 
             page.append({
                 "component": "div", "props": {"class": "text-caption text-medium-emphasis mb-1"},
@@ -1826,35 +1890,46 @@ class MediaGarbageCleaner(_PluginBase):
             })
             rows = self._emby_watched_rows(
                 emby_filtered, selected, toggle_api, delete_api,
-                search_api=f"plugin/MediaGarbageCleaner/search_emby?token={api_token}",
+                search_api=f"plugin/MediaGarbageCleaner/search_emby?apikey={api_token}",
             )
-            # 关键词搜索框：PageRender 的 JSON 渲染器只能绑定静态 events、无法读取
-            # 输入框内容（前端实现 v-bind 静态 props + v-on 静态 events）。
-            # 因此这里用原生 input + 内联脚本：输入停顿 600ms 或按回车/点搜索时，
-            # 调用 search_emby 写入关键词，再点击隐藏按钮触发页面数据刷新
-            # （只刷新插件页数据，不整页重载，弹窗保持打开）。
+            # 关键词搜索框：固定在标题行最右侧，路径芯片过多时折叠，搜索框永不被挤走。
+            # PageRender 只能绑定静态 events、无法读取输入框内容（前端实现是
+            # v-bind 静态 props + v-on 静态 events），所以用原生 input + 内联脚本：
+            # 搜索接口用 apikey 查询参数鉴权（不用 fetch 的默认无鉴权请求），
+            # 写入关键词后点击隐藏的 VBtn 触发 PageRender 的 action → 重新拉取页面数据。
             import html as _html_mod
             _kw_val = _html_mod.escape(str(self._emby_search or ""), quote=True)
-            _search_api = f"plugin/MediaGarbageCleaner/search_emby?token={api_token}"
-            _go_js = ("var k=document.getElementById('mgc-emby-kw').value;"
-                      "fetch('" + _search_api + "&keyword='+encodeURIComponent(k))"
-                      ".then(function(){var b=document.getElementById('mgc-emby-go');if(b)b.click();});")
-            _input_js = ("var s=this;clearTimeout(window.__mgcT);"
-                         "window.__mgcT=setTimeout(function(){var k=s.value;"
-                         "fetch('" + _search_api + "&keyword='+encodeURIComponent(k))"
-                         ".then(function(){var b=document.getElementById('mgc-emby-go');if(b)b.click();});},600);")
+            _search_api = f"plugin/MediaGarbageCleaner/search_emby?apikey={api_token}"
+            # 基址推导 + 请求发送合并成一个自执行函数，任何入口（输入/回车/按钮）
+            # 都先确保基址就绪，避免「直接点搜索按钮时 __mgcBase 未定义」导致请求地址错误。
+            # 基址取当前页面路径里 plugin 之前的部分 + /api/v1/，兼容部署在子路径。
+            _js_call = (
+                "(function(k){"
+                "if(!window.__mgcBase){"
+                "var p=location.pathname,i=p.lastIndexOf('/plugin');"
+                "window.__mgcBase=(i>=0?p.substring(0,i):'')+'/api/v1/';"
+                "}"
+                "var url=window.__mgcBase+'" + _search_api + "&keyword='+encodeURIComponent(k||'');"
+                "var x=new XMLHttpRequest();x.open('GET',url,true);"
+                "var f=function(){var b=document.getElementById('mgc-emby-go');if(b)b.click();};"
+                "x.onload=f;x.onerror=f;x.send();"
+                "})(%s);"
+            )
+            _go_js = _js_call % "document.getElementById('mgc-emby-kw').value"
+            _input_js = ("clearTimeout(window.__mgcT);var s=this;"
+                         "window.__mgcT=setTimeout(function(){" + (_js_call % "s.value") + "},700);")
             _search_html = (
-                '<div style="display:flex;align-items:center;gap:6px;margin-left:12px;">'
-                '<input id="mgc-emby-kw" type="text" placeholder="搜索标题 / 路径" '
+                '<div style="display:flex;align-items:center;gap:6px;white-space:nowrap;">'
+                '<input id="mgc-emby-kw" type="text" placeholder="搜索标题/路径" '
                 'value="' + _kw_val + '" '
                 'style="height:30px;padding:0 8px;border:1px solid rgba(128,128,128,.45);'
-                'border-radius:4px;font-size:13px;width:170px;background:transparent;color:inherit;outline:none;" '
+                'border-radius:4px;font-size:13px;width:150px;background:transparent;color:inherit;outline:none;" '
                 'oninput="' + _input_js + '" '
                 'onkeydown="if(event.key===\'Enter\'){event.preventDefault();' + _go_js + '}">'
                 '<button type="button" onclick="' + _go_js + '" '
-                'style="height:30px;padding:0 12px;border-radius:4px;'
+                'style="height:30px;padding:0 10px;border-radius:4px;'
                 'border:1px solid rgba(128,128,128,.45);background:rgba(128,128,128,.12);'
-                'color:inherit;font-size:13px;cursor:pointer;">搜索</button></div>'
+                'color:inherit;font-size:13px;cursor:pointer;white-space:nowrap;">搜索</button></div>'
             )
             _search_box = {"component": "div", "html": _search_html}
             # 隐藏按钮：被上面的脚本点击后走 refresh 接口，触发 PageRender 重载页面数据
@@ -1864,9 +1939,9 @@ class MediaGarbageCleaner(_PluginBase):
                 "text": "",
                 "events": {"click": {"api": refresh_api, "method": "get"}},
             }
-            page.append(_search_box)
             page.append(_refresh_probe)
-            page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_filtered), rows, header_actions=cat_sel("w"), grid=True))
+            page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_filtered), rows,
+                                           header_actions=cat_sel("w"), grid=True, right_fixed=_search_box))
 
         # 占位区：无垃圾时分两种情况，必须给用户明确反馈
         if not has_results:
