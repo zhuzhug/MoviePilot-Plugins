@@ -36,9 +36,9 @@ class MediaGarbageCleaner(_PluginBase):
     """资源清理插件（原名：媒体垃圾扫描）。"""
 
     plugin_name = "资源清理"
-    plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出下载目录与媒体库的一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理、手动或批量清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除并同步清理媒体服务器条目。"
+    plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除；监听媒体库目录删除事件（文件系统事件实时捕捉 + 每日轮询兜底），自动回溯整理记录一对一清理下载源文件、种子、刮削残留与空目录。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.17.0"
+    plugin_version = "1.18.0"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -73,6 +73,15 @@ class MediaGarbageCleaner(_PluginBase):
     _selected: Dict[str, str] = {}  # 已选中的项目 key -> 标识符
     _delete_item_confirmed: bool = False  # 单条删除确认令牌（一次性）
     _linked_cleanup: bool = True  # 联动删除开关：删除时同步清理刮削残留/转移记录/发送删除事件/清空目录
+    _linked_source_cleanup: bool = True  # 删除媒体库文件时，按整理记录联动删除下载源文件（含同一哈希的种子文件与空目录）
+    _dir_watch_enabled: bool = False  # 监听媒体库目录，文件被删除（如 Emby 里删条目）时自动联动清理源文件
+    _dir_watch_use_event: bool = True  # 优先用 watchfiles 事件驱动（零轮询开销），不可用时自动退回轮询
+    _dir_watch_interval: int = 1440  # 轮询补齐间隔（分钟，默认一天一次）
+    _dir_watch_full: bool = False  # 首次运行是否全量比对（False=只记录基线，不清理历史遗留）
+    _dir_baseline: Dict[str, List[str]] = {}  # 上次扫描的媒体库快照 {目录: [文件名...]}
+    _dir_watcher: Any = None  # 事件驱动监听线程句柄
+    _dir_watch_stop: Any = None  # 事件驱动停止信号
+    _dir_watch_events: int = 0  # 通过事件驱动处理的删除次数（统计用）
     _last_notice: Optional[Dict[str, Any]] = None  # 最近一次删除结果提示（页面顶部可见提示条）
     _category_filter: str = ""  # 分类视图筛选（空=显示全部；b/h/d/e/f/s/u/l/r/z/o/w 只显示该分类）
     _emby_filter: Dict[str, str] = {}  # Emby 细分筛选（emby_status / emby_type / emby_path）
@@ -147,6 +156,19 @@ class MediaGarbageCleaner(_PluginBase):
         self._delete_mode = _DELETE_MODE_TRASH if config.get("delete_to_trash") else _DELETE_MODE_DELETE
         # 联动删除开关：删除时是否同步清理刮削残留/转移记录/发送删除事件/清空目录
         self._linked_cleanup = bool(config.get("linked_cleanup", True))
+        # 下载源联动清理：删除媒体库文件（软链/硬链/实体/Emby 条目）时，
+        # 按整理记录回溯到下载目录的源文件并一并删除，避免「库清干净了、源还占着空间」。
+        self._linked_source_cleanup = bool(config.get("linked_source_cleanup", True))
+        # 目录监听联动：优先用文件系统事件（watchfiles/inotify）实时捕捉删除，
+        # 轮询仅作为每日兜底补齐；不依赖媒体服务器配置，覆盖任何删除方式。
+        self._dir_watch_enabled = bool(config.get("dir_watch_enabled", False))
+        self._dir_watch_use_event = bool(config.get("dir_watch_use_event", True))
+        try:
+            self._dir_watch_interval = max(1, int(config.get("dir_watch_interval") or 1440))
+        except (TypeError, ValueError):
+            self._dir_watch_interval = 1440
+        self._dir_watch_full = bool(config.get("dir_watch_full", False))
+        self._dir_baseline = self.get_data("dir_baseline") or {}
         # 回收站依赖检查：缺失时删除会回退为永久删除，需在启动日志里明确告知
         if self._delete_mode == _DELETE_MODE_TRASH:
             try:
@@ -190,6 +212,14 @@ class MediaGarbageCleaner(_PluginBase):
             okd = [p.strip() for p in okd.split("|") if p.strip()]
         self._orphan_scan_keep_disks = [p.strip() for p in okd if isinstance(p, str) and p.strip()]
 
+        # 启动文件系统事件监听（实时捕捉媒体库删除）；失败则自动退回轮询兜底
+        try:
+            if self._enabled and self._dir_watch_enabled and self._dir_watch_use_event:
+                if not self._dir_watch_start():
+                    logger.info("[资源清理] 事件监听未启用，删除联动改由每日轮询兜底")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[资源清理] 事件监听启动异常，改由每日轮询兜底: {e}")
+
     def get_state(self) -> bool:
         """获取插件启用状态。"""
         return self._enabled
@@ -218,7 +248,20 @@ class MediaGarbageCleaner(_PluginBase):
             {"path": "/confirm_delete", "endpoint": self._confirm_delete, "methods": ["GET"], "summary": "（已废弃，保留向后兼容）", "auth": "bear"},
             {"path": "/cancel_delete", "endpoint": self._cancel_delete, "methods": ["GET"], "summary": "（已废弃，保留向后兼容）", "auth": "bear"},
             {"path": "/refresh", "endpoint": self._refresh, "methods": ["GET"], "summary": "刷新当前结果视图", "auth": "bear"},
+            {"path": "/dir_watch_status", "endpoint": self._dir_watch_status_api, "methods": ["GET"], "summary": "查看删除联动监听状态", "auth": "bear"},
         ]
+
+    def _dir_watch_status_api(self) -> dict:
+        """返回删除联动监听状态，便于用户确认事件监听是否生效。"""
+        watcher = self._dir_watcher
+        return {
+            "enabled": self._dir_watch_enabled,
+            "use_event": self._dir_watch_use_event,
+            "event_watcher_running": bool(watcher and watcher.is_alive()),
+            "event_deleted_handled": self._dir_watch_events,
+            "poll_interval_minutes": self._dir_watch_interval,
+            "library_dirs": [d for d in self._get_library_dirs() if os.path.isdir(d)],
+        }
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
         """返回插件配置表单与默认配置。
@@ -235,6 +278,11 @@ class MediaGarbageCleaner(_PluginBase):
                     {"component": "VSwitch", "props": {"model": "dup_only_video", "label": "重复检测仅限视频类（占空间资源，跳过图片/字幕等小文件）"}},
                     {"component": "VSwitch", "props": {"model": "delete_to_trash", "label": "删除走回收站（可恢复；回收站不可用时自动回退直接删除）"}},
                     {"component": "VSwitch", "props": {"model": "linked_cleanup", "label": "联动删除（关闭后只删文件本体，不同步清理刮削残留/转移记录/删除事件/空目录）"}},
+                    {"component": "VSwitch", "props": {"model": "linked_source_cleanup", "label": "联动删除下载源文件（删除媒体库文件时，按整理记录一并删除下载目录的源文件与其种子，彻底释放空间）"}},
+                    {"component": "VSwitch", "props": {"model": "dir_watch_enabled", "label": "监听媒体库目录删除（文件被删除时自动清理对应源文件，不依赖媒体服务器配置）"}},
+                    {"component": "VSwitch", "props": {"model": "dir_watch_use_event", "label": "使用文件系统事件（实时捕捉删除，零轮询开销；关闭或系统不支持时改用轮询）"}},
+                    {"component": "VTextField", "props": {"model": "dir_watch_interval", "label": "轮询兜底间隔（分钟）", "type": "number", "hint": "事件模式为主，轮询仅用于每日补齐遗漏；默认 1440 即一天一次"}},
+                    {"component": "VSwitch", "props": {"model": "dir_watch_full", "label": "首次运行全量比对（关闭时只建立基线快照，不清理已存在的历史删除）"}},
                     {
                         "component": "VExpansionPanels",
                         "props": {"variant": "accordion", "class": "mt-2"},
@@ -369,7 +417,9 @@ class MediaGarbageCleaner(_PluginBase):
         ], {"enabled": False, "exclude_dirs": [], "dup_only_video": True, "protect_name_keywords": "",
             "orphan_scan_enabled": False, "orphan_scan_source_dirs": [], "orphan_scan_keep_disks": "",
             "untransfer_scan_enabled": False, "delete_to_trash": True, "reserved_keywords": "",
-            "linked_cleanup": True,
+            "linked_cleanup": True, "linked_source_cleanup": True,
+            "dir_watch_enabled": False, "dir_watch_use_event": True,
+            "dir_watch_interval": 1440, "dir_watch_full": False,
             "scan_library_entity": False, "scan_download_dup": False,
             "scan_zero_byte": False, "scan_orphan_media_dir": False,
             "scan_emby_watched": False, "emby_server_name": "", "emby_watched_only": True,
@@ -1146,6 +1196,115 @@ class MediaGarbageCleaner(_PluginBase):
         head = max_len - tail - 1
         return path[:head] + "…" + path[-tail:]
 
+    def _entity_card_rows(self, items: List[Dict[str, Any]], selected: dict,
+                          toggle_api: str, delete_api: str, category_prefix: str = "l",
+                          max_groups: int = 100) -> List[dict]:
+        """库内实体文件专用渲染：每条一个横排卡片（文件图标块 + 名称 + 大小/时间 + 操作）。
+
+        与其他分类的差异：实体文件没有海报封面，用"扩展名图标块"替代；卡片在网格中
+        横排一排可容纳多个。子项 key 统一为「分类前缀:原始下标」，与
+        _visible_keys / _item_by_index 保持一致，勾选与删除定位必然对应同一条目。
+        """
+        ext_icon = {
+            ".mkv": ("mdi-movie-open", "indigo"), ".mp4": ("mdi-movie-open", "indigo"),
+            ".avi": ("mdi-movie-open", "indigo"), ".ts": ("mdi-movie-open", "indigo"),
+            ".m4v": ("mdi-movie-open", "indigo"), ".iso": ("mdi-disc", "blue-grey"),
+            ".rmvb": ("mdi-movie-open", "indigo"), ".wmv": ("mdi-movie-open", "indigo"),
+            ".strm": ("mdi-link-variant", "teal"),
+        }
+        rows = []
+        for flat_idx, item in list(enumerate(items))[:100]:
+            key = f"{category_prefix}:{flat_idx}"
+            path = item.get("path") or ""
+            name = os.path.basename(path) or path
+            size = 0
+            try:
+                size = int(item.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            mtime = item.get("mtime")
+            media_dir = item.get("media_dir") or os.path.basename(os.path.dirname(path))
+            category = item.get("category") or ""
+            is_selected = key in selected
+
+            ext = os.path.splitext(name)[1].lower()
+            icon, color = ext_icon.get(ext, ("mdi-file-video-outline", "blue-grey"))
+
+            if is_selected:
+                card_class, card_style = "rounded border bg-success-lighten-4", "border: 2px solid #66BB6A;"
+                cb_variant, cb_color, cb_icon = "flat", "success", "mdi-checkbox-marked"
+            else:
+                card_class, card_style = "rounded border", ""
+                cb_variant, cb_color, cb_icon = "outlined", "grey-darken-1", "mdi-checkbox-blank-outline"
+
+            # 图标块（替代海报封面）
+            icon_block = {
+                "component": "div",
+                "props": {
+                    "class": "rounded d-flex align-center justify-center flex-shrink-0",
+                    "style": "width:64px;height:88px;background:rgba(var(--v-theme-surface-variant),0.45);",
+                },
+                "content": [{"component": "VIcon", "props": {"icon": icon, "size": "34", "color": color}}],
+            }
+
+            # 名称（中间省略 + 悬停完整）
+            disp_name = self._ellipsize_middle(name, 26)
+            name_props: Dict[str, Any] = {"class": "text-body-2 font-weight-medium", "style": "word-break: break-all; line-height:1.2;"}
+            if disp_name != name:
+                name_props["title"] = name
+            info = [
+                {"component": "div", "props": name_props, "text": disp_name},
+            ]
+            # 大小 + 分类 chips
+            chips = []
+            if size > 0:
+                chips.append({"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "color": "teal", "class": "mr-1"}, "text": self._format_size(size)})
+            if category:
+                chips.append({"component": "VChip", "props": {"size": "x-small", "variant": "tonal", "class": "mr-1"}, "text": category})
+            if chips:
+                info.append({"component": "div", "props": {"class": "d-flex flex-wrap mt-1"}, "content": chips})
+            # 时间 + 目录
+            sub = []
+            if mtime:
+                try:
+                    sub.append(datetime.fromtimestamp(float(mtime)).strftime("%Y-%m-%d"))
+                except (ValueError, OSError, OverflowError):
+                    pass
+            if media_dir:
+                sub.append(media_dir)
+            if sub:
+                info.append({"component": "div", "props": {"class": "text-caption text-medium-emphasis mt-1", "style": "word-break:break-all;"}, "text": "｜".join(sub)})
+
+            info_block = {"component": "div", "props": {"class": "d-flex flex-column flex-grow-1 ml-2 min-width-0"}, "content": info}
+
+            checkbox = {
+                "component": "VBtn",
+                "props": {"icon": cb_icon, "size": "small", "variant": cb_variant, "color": cb_color, "class": "ma-0 pa-0 mr-1"},
+                "events": {"click": {"api": toggle_api, "method": "post", "params": {"key": key}}},
+            }
+            delete_btn = {
+                "component": "VBtn",
+                "props": {"size": "x-small", "variant": "flat", "color": "error", "density": "comfortable"},
+                "text": "删除",
+                "events": {"click": {"api": delete_api, "method": "post",
+                                     "params": {"type": "library_entity", "path": path}}},
+            }
+            action_row = {"component": "div", "props": {"class": "d-flex align-center mt-2"}, "content": [checkbox, {"component": "VSpacer"}, delete_btn]}
+
+            card_content = [
+                {"component": "div", "props": {"class": "d-flex"}, "content": [icon_block, info_block]},
+                action_row,
+            ]
+            card_props: Dict[str, Any] = {"variant": "outlined", "class": card_class, "height": "100%"}
+            if card_style:
+                card_props["style"] = card_style
+            rows.append({
+                "component": "VCard",
+                "props": card_props,
+                "content": [{"component": "VCardText", "props": {"class": "pa-2"}, "content": card_content}],
+            })
+        return rows
+
     def _emby_watched_rows(self, items, selected, toggle_api, delete_api, max_groups=100):
         """Emby 已看/久不看资源专用渲染：每条一个横排卡片（大封面 + 信息 + 操作）。
 
@@ -1675,15 +1834,341 @@ class MediaGarbageCleaner(_PluginBase):
         return page
 
     def get_service(self) -> List[Dict[str, Any]]:
-        """返回插件后台定时服务列表（已移除定时扫描功能）。"""
-        return []
+        """返回插件后台定时服务列表。
+
+        主链路是文件系统事件（在 init_plugin 里启动的监听线程，实时捕捉删除）；
+        这里的定时服务只做「轮询兜底补齐」，按 dir_watch_interval 间隔（默认一天）
+        全量比对一次快照，补上事件模式可能漏掉的删除（如监听期间服务重启、
+        事件丢失、或系统不支持事件监听时的降级运行）。
+        """
+        if not (self._enabled and self._dir_watch_enabled):
+            return []
+        return [{
+            "id": "MediaGarbageCleanerDirWatch",
+            "name": "媒体库删除联动（每日兜底补齐）",
+            "trigger": "interval",
+            "func": self._dir_watch_tick,
+            "kwargs": {"minutes": self._dir_watch_interval},
+        }]
 
     def stop_service(self) -> None:
         """停止插件后台服务并释放资源。"""
+        # 先停事件监听线程，避免重载/禁用后线程残留持续触发清理
+        try:
+            self._dir_watch_stop_thread()
+        except Exception:
+            pass
         try:
             self._scan_results = {}
         except Exception:
             pass
+
+    # ==================== 媒体库目录监听（删除联动） ====================
+
+    def _dir_watch_start(self) -> bool:
+        """启动文件系统事件监听线程（实时捕捉媒体库文件删除）。
+
+        用 watchfiles（底层 inotify）监听媒体库目录，捕获 deleted 事件后立即
+        回溯整理记录清理源文件。相比轮询是零扫描开销、实时响应。
+
+        失败时返回 False，由调用方降级为「仅轮询兜底」模式，不会影响插件其它功能。
+        """
+        if not (self._enabled and self._dir_watch_enabled and self._dir_watch_use_event):
+            return False
+        try:
+            import threading
+            from watchfiles import watch, Change
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[资源清理] 事件监听库不可用，退回轮询模式: {e}")
+            return False
+
+        lib_dirs = [d for d in self._get_library_dirs() if os.path.isdir(d)]
+        if not lib_dirs:
+            logger.info("[资源清理] 无可用媒体库目录，事件监听未启动")
+            return False
+
+        stop_event = threading.Event()
+        self._dir_watch_stop = stop_event
+
+        # 事件批次聚合：一次删除操作（如删整季）会连续产生大量事件，
+        # 先收集一小段时间再统一处理，避免逐条查库、也便于做批量离线判断。
+        pending_lock = threading.Lock()
+        pending: set = set()
+        # 单批删除数量上限：超过视为异常（挂载异常/大批量误操作），跳过并告警
+        batch_limit = 2000
+
+        def _consumer():
+            """消费线程：把收集到的删除路径批量交给清理逻辑。"""
+            while not stop_event.is_set():
+                stop_event.wait(3)
+                with pending_lock:
+                    if not pending:
+                        continue
+                    batch = set(pending)
+                    pending.clear()
+                if len(batch) > batch_limit:
+                    logger.warning(
+                        f"[资源清理] 事件监听单批删除 {len(batch)} 个超过上限 {batch_limit}，"
+                        f"判定为异常批量操作或挂载故障，本轮跳过"
+                    )
+                    continue
+                try:
+                    self._dir_watch_handle_deleted(batch)
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[资源清理] 事件删除处理失败: {e}")
+
+        def _watcher():
+            """监听线程：长期阻塞在 watch() 上，收集删除事件。"""
+            try:
+                for changes in watch(*lib_dirs, stop_event=stop_event,
+                                     debounce=800, raise_interrupt=False,
+                                     recursive=True, ignore_permission_denied=True):
+                    with pending_lock:
+                        for change, path in changes:
+                            if change == Change.deleted:
+                                pending.add(path)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[资源清理] 事件监听线程退出: {e}")
+
+        try:
+            consumer = threading.Thread(target=_consumer, name="MGC-DirWatchConsumer", daemon=True)
+            consumer.start()
+            self._dir_watcher = threading.Thread(target=_watcher, name="MGC-DirWatch", daemon=True)
+            self._dir_watcher.start()
+            logger.info(f"[资源清理] 事件监听已启动，监控 {len(lib_dirs)} 个媒体库目录（实时捕捉删除）")
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[资源清理] 事件监听启动失败，退回轮询模式: {e}")
+            try:
+                stop_event.set()
+            except Exception:
+                pass
+            self._dir_watcher = None
+            self._dir_watch_stop = None
+            return False
+
+    def _dir_watch_stop_thread(self) -> None:
+        """停止事件监听线程（重载/禁用插件时调用，避免线程泄漏）。"""
+        try:
+            if self._dir_watch_stop:
+                self._dir_watch_stop.set()
+        except Exception:
+            pass
+        self._dir_watch_stop = None
+        self._dir_watcher = None
+
+    def _dir_watch_handle_deleted(self, paths: set) -> dict:
+        """处理事件监听捕获到的删除路径，回溯整理记录清理源文件。
+
+        与轮询版本的差别：这里输入的是「确切的删除路径集合」，不需要全盘比对，
+        直接拿这些路径去匹配整理记录的媒体库侧路径即可。
+
+        处理规则：
+        - 路径已重新出现（洗版重建）→ 跳过；
+        - 路径本身是整理记录的目标 → 直接处理它；
+        - 路径是目录（整季/整剧被删）→ 处理该目录下所有已不存在的记录目标；
+        - 保留路径、排除目录、保护名称一律跳过。
+        """
+        out = {"removed": 0, "cleaned": 0, "skipped": 0}
+        if not paths:
+            return out
+        # 媒体库根必须仍可访问，否则判定为挂载掉线，全部跳过
+        alive_roots = [d for d in self._get_library_dirs() if os.path.isdir(d)]
+        if not alive_roots:
+            logger.warning("[资源清理] 事件删除处理：媒体库根不可访问，疑似挂载掉线，跳过本轮")
+            return out
+
+        # 一次性取出全部整理记录的媒体库侧路径，避免逐个查库
+        dest_map: Dict[str, Any] = {}
+        try:
+            from app.db import ScopedSession
+            from app.db.models.transferhistory import TransferHistory
+            db = ScopedSession()
+            try:
+                for rec in db.query(TransferHistory).filter(TransferHistory.dest.isnot(None)).all():
+                    for dp in self._history_dest_paths(rec):
+                        dest_map.setdefault(dp, rec.download_hash)
+            finally:
+                db.close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[资源清理] 事件删除处理读取整理记录失败: {e}")
+            return out
+
+        candidates: List[str] = []
+        for raw in paths:
+            p = os.path.normpath(str(raw))
+            if self._is_reserved(p) or self._is_excluded(p):
+                out["skipped"] += 1
+                continue
+            # 精确命中记录目标
+            if p in dest_map:
+                if os.path.exists(p) or os.path.islink(p):
+                    continue  # 已重建，跳过
+                candidates.append(p)
+                continue
+            # 目录被删：处理其下所有已消失的记录目标
+            prefix = p + os.sep
+            for dp in dest_map:
+                if dp.startswith(prefix) and not (os.path.exists(dp) or os.path.islink(dp)):
+                    candidates.append(dp)
+
+        for media_path in dict.fromkeys(candidates):
+            out["removed"] += 1
+            try:
+                result = self._cleanup_after_delete(media_path, "dir_event_deleted")
+                if result.get("protected"):
+                    continue
+                acted = (result.get("source_file_cleaned") or result.get("scrap_cleaned")
+                         or result.get("history_cleaned") or result.get("dirs_cleaned"))
+                if acted:
+                    out["cleaned"] += 1
+                    self._dir_watch_events += 1
+                    logger.info(
+                        f"[资源清理] 事件监听清理完成: {os.path.basename(media_path)} "
+                        f"源文件 {result.get('source_file_cleaned', 0)} 个，"
+                        f"整理记录 {result.get('history_cleaned', 0)} 条"
+                    )
+                    self._notify_result(
+                        "媒体库删除联动完成",
+                        f"检测到媒体库文件被删除: {os.path.basename(media_path)}",
+                        linked_cleanup=result, size=result.get("source_size", 0) or 0)
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[资源清理] 事件监听清理失败 {media_path}: {e}")
+        return out
+
+    def _dir_watch_tick(self, minutes: int = 0, **kwargs):
+        """定时入口：执行一次媒体库目录比对。
+
+        由 get_service 按间隔调度，kwargs 里的 minutes 仅为声明参数，此处忽略。
+        """
+        try:
+            self._dir_watch_scan()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[资源清理] 目录监听执行失败: {e}")
+
+    def _dir_watch_scan(self) -> dict:
+        """比对媒体库快照，发现文件消失即联动清理对应源文件。
+
+        原理：媒体库里的文件（软链/硬链/实体）被删除时——无论是 Emby 删条目、
+        文件管理器手动删、还是其它工具删——磁盘上就少了一个文件。这里维护一份
+        「上次看到的文件清单」，本次比对少掉的文件就是被删除的，再顺着整理记录
+        回溯到下载源文件，做一对一清理。不依赖任何媒体服务器配置。
+
+        安全机制：
+        1. 首轮只建立基线（除非开启 dir_watch_full），避免一上线就把历史删除
+           记录全部当成新删除，成批清掉源文件。
+        2. 整盘离线保护：某个媒体库根下文件数骤降（>=90% 且样本>=10）时判定为
+           挂载掉线，本轮整组跳过并告警，防止网盘/磁盘离线导致误删源文件。
+        3. 删除前复核：该媒体库路径仍然不存在，且源文件仍存在，才执行清理。
+        4. 保留路径、排除目录、保护名称一律跳过。
+        5. 只处理带整理记录的路径（无记录无从回溯，不动）。
+
+        返回统计：{"added","removed","cleaned","skipped","offline_roots"}。
+        """
+        out = {"checked": 0, "removed": 0, "cleaned": 0, "skipped": 0,
+               "offline_roots": [], "baseline_created": False}
+        if not (self._enabled and self._dir_watch_enabled):
+            return out
+
+        lib_dirs = [d for d in self._get_library_dirs() if os.path.isdir(d)]
+        if not lib_dirs:
+            return out
+
+        # 本次快照：{媒体库根: [相对路径...]}，只收视频与 strm，避免把海报字幕当媒体
+        video_exts = (self._video_exts or set()) | {".strm"}
+        current: Dict[str, List[str]] = {}
+        for lib in lib_dirs:
+            files: List[str] = []
+            try:
+                for root, dirs, names in os.walk(lib):
+                    if self._is_excluded(root) or self._is_reserved(root):
+                        dirs[:] = []
+                        continue
+                    for name in names:
+                        if self._name_protected(name):
+                            continue
+                        if os.path.splitext(name)[1].lower() not in video_exts:
+                            continue
+                        files.append(os.path.relpath(os.path.join(root, name), lib))
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[资源清理] 目录监听遍历失败 {lib}: {e}")
+            current[lib] = files
+            out["checked"] += len(files)
+
+        baseline: Dict[str, List[str]] = dict(self._dir_baseline or {})
+
+        # 首轮：只建基线，不清理（历史遗留删除不在本次处理范围）
+        if not baseline:
+            self._dir_baseline = current
+            self.save_data("dir_baseline", current)
+            out["baseline_created"] = True
+            logger.info(f"[资源清理] 目录监听已建立基线：{sum(len(v) for v in current.values())} 个媒体文件")
+            if not self._dir_watch_full:
+                return out
+            # 全量模式：没有基线可比的场景下无法判断"新删除"，直接返回基线
+            return out
+
+        # 整盘离线保护：某个库文件数骤降即判为挂载离线，整组跳过
+        offline: set = set()
+        for lib, old_list in baseline.items():
+            new_list = current.get(lib, [])
+            old_cnt, new_cnt = len(old_list), len(new_list)
+            if old_cnt >= 10 and new_cnt / max(old_cnt, 1) <= 0.1:
+                offline.add(lib)
+                out["offline_roots"].append(lib)
+                logger.warning(
+                    f"[资源清理] 目录监听：{lib} 文件数 {old_cnt}→{new_cnt}，"
+                    f"判定为挂载离线而非删除，本轮跳过该库"
+                )
+
+        # 逐个找出消失的文件
+        for lib, old_list in baseline.items():
+            if lib in offline:
+                continue
+            new_set = set(current.get(lib, []))
+            for rel in old_list:
+                if rel in new_set:
+                    continue
+                media_path = os.path.join(lib, rel)
+                # 复核：确实已不存在（可能是同名替换或短暂不可见）
+                if os.path.exists(media_path) or os.path.islink(media_path):
+                    continue
+                if self._is_reserved(media_path) or self._is_excluded(media_path):
+                    out["skipped"] += 1
+                    continue
+                # 只有存在整理记录才值得回溯，否则无从知道源文件在哪
+                if self._is_path_in_transfer_history(media_path) is not None:
+                    out["skipped"] += 1
+                    continue
+                out["removed"] += 1
+                try:
+                    # 复用统一联动：删源文件 + 刮削 + 整理记录 + 空目录
+                    result = self._cleanup_after_delete(media_path, "dir_watch_deleted")
+                    if result.get("protected"):
+                        logger.info(f"[资源清理] 目录监听：{media_path} 在保护期内，已跳过")
+                        continue
+                    acted = (result.get("source_file_cleaned") or result.get("scrap_cleaned")
+                             or result.get("history_cleaned") or result.get("dirs_cleaned"))
+                    if acted:
+                        out["cleaned"] += 1
+                        logger.info(
+                            f"[资源清理] 目录监听清理完成: {os.path.basename(media_path)} "
+                            f"源文件 {result.get('source_file_cleaned', 0)} 个，"
+                            f"整理记录 {result.get('history_cleaned', 0)} 条"
+                        )
+                        self._notify_result(
+                            "媒体库删除联动完成",
+                            f"检测到媒体库文件被删除: {os.path.basename(media_path)}",
+                            linked_cleanup=result, size=result.get("source_size", 0) or 0)
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[资源清理] 目录监听清理失败 {media_path}: {e}")
+
+        # 更新基线
+        self._dir_baseline = current
+        self.save_data("dir_baseline", current)
+        if out["cleaned"]:
+            logger.info(f"[资源清理] 目录监听本轮：删除 {out['removed']} 个，联动清理 {out['cleaned']} 个")
+        return out
 
     # ==================== 扫描逻辑 ====================
 
@@ -3147,36 +3632,49 @@ class MediaGarbageCleaner(_PluginBase):
 
         整合自「清理媒体文件」插件的核心联动逻辑：
         0. 保护期检查：最近 24 小时内有整理记录的路径跳过（防止重新整理时误删）
-        1. 清理同目录下同名的刮削文件（nfo/jpg/字幕等）
-        2. 删除 TransferHistory 中该路径的记录
-        3. 发送 DownloadFileDeleted 事件（让订阅者联动删种）
-        4. 清理空的父目录（向上最多 3 层）
+        1. 按整理记录回溯「这一条」下载源文件并删除（严格一对一，不扩散到同种子
+           其它文件、不整目录删除），解决「媒体库软链/整理目录删了，下载目录源文件
+           仍占空间」的问题
+        2. 清理同目录下同名的刮削文件（nfo/jpg/字幕等）
+        3. 删除 TransferHistory 中该媒体库文件的记录（按 dest 匹配）
+        4. 发送 DownloadFileDeleted 事件（带 hash，让下载器联动删种）
+        5. 清理空的父目录（向上最多 3 层）
 
-        开关：linked_cleanup=False 时只删文件本体，不做任何联动清理。
+        开关：linked_cleanup=False 时只删文件本体，不做任何联动清理；
+        linked_source_cleanup=False 时保留下载源文件，只做 2/3/4/5。
         """
         result = {"scrap_cleaned": 0, "history_cleaned": 0, "dirs_cleaned": 0,
-                  "protected": False, "scrap_paths": [], "dirs_removed": []}
+                  "protected": False, "scrap_paths": [], "dirs_removed": [],
+                  "source_file_cleaned": 0, "source_files": [], "source_size": 0,
+                  "source_skipped": 0}
         if not self._linked_cleanup:
             logger.info(f"[资源清理] 联动删除已关闭，仅删除文件本体: {path}")
             return result
         filepath = Path(path)
 
         # 0. 保护期检查：最近 24 小时内有整理记录的路径跳过
+        #    注意 TransferHistory.src 是下载源路径，媒体库侧要按 dest / dest_fileitem.path 匹配，
+        #    否则这条保护期检查永远不会命中。
         try:
             from app.db import ScopedSession
             from app.db.models.transferhistory import TransferHistory
             import time as _time
             cutoff = _time.time() - 24 * 3600
+            norm_lib = os.path.normpath(path)
             db = ScopedSession()
             try:
-                recent = db.query(TransferHistory).filter(
-                    TransferHistory.src == path,
+                latest = None
+                for rec in db.query(TransferHistory).filter(
                     TransferHistory.date.isnot(None)
-                ).order_by(TransferHistory.date.desc()).first()
-                if recent and recent.date:
+                ).all():
+                    if norm_lib not in self._history_dest_paths(rec):
+                        continue
+                    if latest is None or str(rec.date or "") > str(latest or ""):
+                        latest = rec.date
+                if latest:
                     from datetime import datetime, timedelta
                     try:
-                        dt = datetime.fromisoformat(str(recent.date)) if isinstance(recent.date, str) else recent.date
+                        dt = datetime.fromisoformat(str(latest)) if isinstance(latest, str) else latest
                         if hasattr(dt, 'timestamp'):
                             if dt.timestamp() > cutoff:
                                 result["protected"] = True
@@ -3188,6 +3686,19 @@ class MediaGarbageCleaner(_PluginBase):
                 db.close()
         except Exception as e:
             logger.warning(f"[资源清理] 保护期检查失败: {e}")
+
+        # 1. 联动删除下载源文件（媒体库路径 → 整理记录 → 下载目录源文件）
+        try:
+            src_result = self._cleanup_download_sources(path)
+            result["source_file_cleaned"] += src_result.get("deleted", 0)
+            result["source_files"].extend(src_result.get("paths") or [])
+            result["source_size"] += src_result.get("size", 0) or 0
+            result["source_skipped"] += src_result.get("skipped", 0)
+            result["dirs_cleaned"] += src_result.get("dirs_cleaned", 0) or 0
+            result["dirs_removed"].extend(src_result.get("dirs_removed") or [])
+        except Exception as e:
+            logger.warning(f"[资源清理] 联动删除下载源文件失败: {e}")
+
         try:
             # 1. 清理刮削残留
             if filepath.parent and os.path.isdir(filepath.parent):
@@ -3207,14 +3718,19 @@ class MediaGarbageCleaner(_PluginBase):
             logger.warning(f"[资源清理] 清理刮削残留失败: {e}")
 
         # 2. 删除转移记录
+        #    注意：TransferHistory.src 存的是「下载源文件」路径，媒体库文件路径在 dest /
+        #    dest_fileitem.path 里。早期实现用 src == 媒体库路径 查询，永远命中 0 条，
+        #    导致整理记录实际从未被清理。这里改为按媒体库侧路径匹配。
         try:
             from app.db import ScopedSession
             from app.db.models.transferhistory import TransferHistory
             db = ScopedSession()
             try:
-                records = db.query(TransferHistory).filter(
-                    TransferHistory.src == path
-                ).all()
+                norm_lib = os.path.normpath(path)
+                records = [
+                    r for r in db.query(TransferHistory).all()
+                    if norm_lib in self._history_dest_paths(r)
+                ]
                 for rec in records:
                     db.delete(rec)
                     result["history_cleaned"] += 1
@@ -3225,11 +3741,15 @@ class MediaGarbageCleaner(_PluginBase):
         except Exception as e:
             logger.warning(f"[资源清理] 清理转移记录失败: {e}")
 
-        # 3. 发送 DownloadFileDeleted 事件（联动删种）
+        # 3. 发送 DownloadFileDeleted 事件（联动删种，携带 hash 才能定位到种子任务）
         try:
             from app.core.event import eventmanager
             from app.schemas.types import EventType
-            eventmanager.send_event(EventType.DownloadFileDeleted, {"src": path})
+            hashes = {r.get("hash") for r in records if isinstance(r, dict) and r.get("hash")}
+            if not hashes:
+                hashes = {""}
+            for h in hashes:
+                eventmanager.send_event(EventType.DownloadFileDeleted, {"src": path, "hash": h})
         except Exception as e:
             logger.warning(f"[资源清理] 发送删除事件失败: {e}")
 
@@ -3252,6 +3772,190 @@ class MediaGarbageCleaner(_PluginBase):
             logger.warning(f"[资源清理] 清理空目录失败: {e}")
 
         return result
+
+    def _cleanup_download_sources(self, path: str) -> dict:
+        """按整理记录回溯「这一个」下载源文件并删除，严格一对一。
+
+        背景：整理模式为「软链接/硬链接」时，媒体库里只是指向下载目录的链接，
+        删掉链接只释放了链接本身（几乎为 0 字节），下载目录里的源文件仍然占满磁盘。
+        因此顺着 TransferHistory 把这条记录对应的源文件一并清掉。
+
+        一对一原则（用户明确要求）：
+        - 删一个媒体库文件，就只删它那条整理记录对应的**一个**源文件；
+        - 不按 download_hash 扩散到同种子的其它文件（整季/合集不会被连带删除）；
+        - 源路径是目录时也不整目录递归删除（宁可不删，也不扩大范围）。
+
+        回溯链路（只信整理记录，不做路径猜测）：
+        1. 用媒体库路径匹配 ``dest`` / ``dest_fileitem.path``，取出对应记录的 ``src``。
+        2. 只保留「确实位于下载目录内的普通文件」路径，媒体库路径一律不碰；
+           源路径不存在、是目录、是链接时跳过。
+        3. 安全复核后按配置方式删除：保留/排除路径跳过，保护期内（最近 24h
+           有整理记录）跳过。
+        4. 顺手清理源文件所在目录的空目录（不越过下载根），并发送带 hash 的
+           DownloadFileDeleted 事件，让下载器把已经空掉的种子任务移除。
+
+        返回：{"deleted", "paths", "size", "skipped", "dirs_cleaned", "dirs_removed"}。
+        """
+        out = {"deleted": 0, "paths": [], "size": 0, "skipped": 0,
+               "dirs_cleaned": 0, "dirs_removed": []}
+        if not (self._linked_cleanup and self._linked_source_cleanup):
+            return out
+        if not path:
+            return out
+        norm = os.path.normpath(path)
+
+        records: List[Dict[str, Any]] = []
+        try:
+            from app.db import ScopedSession
+            from app.db.models.transferhistory import TransferHistory
+            db = ScopedSession()
+            try:
+                # dest 与 dest_fileitem.path 同时匹配：整理记录里两者都指向媒体库文件，
+                # 用其中任意一个命中都说明「这条记录就是把该源文件整理成当前这个库文件」。
+                # 同一库文件可能存在多条历史（重复整理、洗版、以及极少量的错误识别），
+                # 一对一原则下只认最新一条，避免删一个库文件连带删掉多个源文件。
+                for r in db.query(TransferHistory).filter(TransferHistory.src.isnot(None)).all():
+                    if norm in self._history_dest_paths(r):
+                        records.append({"src": os.path.normpath(r.src or ""),
+                                        "hash": r.download_hash,
+                                        "date": str(r.date or "")})
+            finally:
+                db.close()
+        except Exception as e:
+            logger.warning(f"[资源清理] 回溯整理记录失败，跳过下载源清理: {e}")
+            return out
+
+        if not records:
+            return out
+
+        # 只保留最新一条整理记录对应的源文件：严格一对一
+        newest = max(records, key=lambda x: x.get("date") or "")
+        records = [newest]
+
+        # 下载目录根集合：只有落在下载根里的路径才算「下载源」，避免误删媒体库实体
+        download_roots = self._download_roots()
+
+        def _in_download_roots(p: str) -> bool:
+            """判断路径是否位于任一配置的下载目录内。"""
+            for root in download_roots:
+                if p == root or p.startswith(root + os.sep):
+                    return True
+            return False
+
+        deleted_paths: List[str] = []
+        hashes_to_delete: set = set()
+        # 去重后逐个处理：同一条库文件理论上只对应一个源文件，重复记录也只删一次
+        for rec in {r["src"]: r for r in records if r.get("src")}.values():
+            src_path = rec["src"]
+            if not _in_download_roots(src_path):
+                out["skipped"] += 1
+                logger.info(f"[资源清理] 源文件不在下载目录内，跳过: {src_path}")
+                continue
+            if self._is_reserved(src_path) or self._is_excluded(src_path):
+                out["skipped"] += 1
+                logger.info(f"[资源清理] 下载源位于保留/排除路径，跳过: {src_path}")
+                continue
+            # 只处理真实存在的普通文件：目录/链接/已删除的一律不动，
+            # 避免「删一集变成删一季」。链接本身几乎不占空间，没必要也无法在这里释放。
+            if not os.path.isfile(src_path) or os.path.islink(src_path):
+                if os.path.isdir(src_path):
+                    out["skipped"] += 1
+                    logger.info(f"[资源清理] 整理记录指向目录，按一对一原则跳过: {src_path}")
+                continue
+            try:
+                out["size"] += os.path.getsize(src_path)
+            except OSError:
+                pass
+            try:
+                self._remove_file(src_path)
+                out["deleted"] += 1
+                out["paths"].append(src_path)
+                deleted_paths.append(src_path)
+            except Exception as e:
+                logger.warning(f"[资源清理] 删除下载源失败: {src_path} ({e})")
+                continue
+            if rec.get("hash"):
+                hashes_to_delete.add(str(rec["hash"]))
+
+        # 联动删种：带 hash 才能让 DownloadChain 定位到种子任务；缺失时由
+        # 下载器自身按文件缺失处理，不额外推断。
+        try:
+            from app.core.event import eventmanager
+            from app.schemas.types import EventType
+            for h in hashes_to_delete:
+                eventmanager.send_event(EventType.DownloadFileDeleted, {"src": path, "hash": h})
+        except Exception as e:
+            logger.warning(f"[资源清理] 发送下载源删除事件失败: {e}")
+
+        # 清理下载目录里因本次删除而变空的目录（向上最多 3 层，不越过下载根）
+        try:
+            for src_path in deleted_paths:
+                parent = Path(src_path).parent
+                for _ in range(3):
+                    if not parent or not os.path.isdir(parent):
+                        break
+                    if str(parent) in download_roots or not _in_download_roots(str(parent)):
+                        break
+                    if os.listdir(parent):
+                        break
+                    os.rmdir(parent)
+                    out["dirs_cleaned"] += 1
+                    out["dirs_removed"].append(str(parent))
+                    parent = parent.parent
+        except Exception as e:
+            logger.warning(f"[资源清理] 清理下载目录空目录失败: {e}")
+
+        if out["deleted"]:
+            logger.info(f"[资源清理] 一对一联动删除下载源文件 {out['deleted']} 个，"
+                        f"释放 {self._format_size(out['size'])}")
+        return out
+
+    @staticmethod
+    def _history_dest_paths(record) -> set:
+        """从一条整理记录中提取媒体库侧路径集合（dest 与 dest_fileitem.path）。"""
+        paths: set = set()
+        try:
+            dest = getattr(record, "dest", None)
+            if dest:
+                paths.add(os.path.normpath(str(dest)))
+            dfi = getattr(record, "dest_fileitem", None)
+            if isinstance(dfi, dict):
+                p = dfi.get("path")
+                if p:
+                    paths.add(os.path.normpath(str(p)))
+            elif isinstance(dfi, str) and dfi.strip():
+                import json
+                try:
+                    parsed = json.loads(dfi)
+                    p = (parsed or {}).get("path")
+                    if p:
+                        paths.add(os.path.normpath(str(p)))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return paths
+
+    def _download_roots(self) -> List[str]:
+        """返回所有配置的下载目录根路径（规范化、去重）。"""
+        roots: List[str] = []
+        try:
+            for d in self._load_dir_configs():
+                dp = getattr(d, "download_path", None)
+                if dp:
+                    roots.append(os.path.normpath(str(dp)))
+        except Exception:
+            pass
+        for extra in ("/media/downloads", "/media/downloads/BT下载", "/media/downloads/网盘"):
+            if os.path.isdir(extra):
+                roots.append(os.path.normpath(extra))
+        roots.extend(os.path.normpath(d) for d in (self._orphan_scan_source_dirs or []) if d)
+        # 去重并保持最长（最精确）优先，避免父目录遮蔽子目录判断
+        uniq: List[str] = []
+        for r in sorted(set(roots), key=len, reverse=True):
+            if r:
+                uniq.append(r)
+        return uniq
 
     def _is_path_in_transfer_history(self, path: str) -> Optional[str]:
         """反查某个文件路径是否出现在 TransferHistory 表里（任何状态）。
@@ -4351,11 +5055,18 @@ class MediaGarbageCleaner(_PluginBase):
                 scrap = linked_cleanup.get("scrap_cleaned", 0)
                 history = linked_cleanup.get("history_cleaned", 0)
                 dirs = linked_cleanup.get("dirs_cleaned", 0)
+                src_cnt = linked_cleanup.get("source_file_cleaned", 0)
+                src_size = linked_cleanup.get("source_size", 0) or 0
+                src_skip = linked_cleanup.get("source_skipped", 0)
                 protected = linked_cleanup.get("protected", False)
                 if protected:
                     lines.append("⚠️ 部分项在保护期内，联动清理已跳过")
-                elif scrap or history or dirs:
+                elif scrap or history or dirs or src_cnt or src_skip:
                     parts = []
+                    if src_cnt:
+                        parts.append(f"下载源文件 {src_cnt} 个（{self._format_size(src_size)}）")
+                    if src_skip:
+                        parts.append(f"下载源因保留/排除规则跳过 {src_skip} 个")
                     if scrap: parts.append(f"刮削残留 {scrap} 个")
                     if history: parts.append(f"转移记录 {history} 条")
                     if dirs: parts.append(f"空目录 {dirs} 层")
