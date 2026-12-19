@@ -38,7 +38,7 @@ class MediaGarbageCleaner(_PluginBase):
     plugin_name = "资源清理"
     plugin_desc = "扫描媒体库断链/硬链/重复/空目录/孤儿 strm/未整理/失败记录，并给出一一对应摘要（库内实体文件、下载库冗余副本、零字节文件、孤儿媒体目录）；支持按地址与名称保护、单次确认清理；联动 Emby 列出已看/入库久不看资源，带封面多选一键删除；监听媒体库目录删除事件（文件系统事件实时捕捉 + 每日轮询兜底），自动回溯整理记录一对一清理下载源文件、种子、刮削残留与空目录。"
     plugin_icon = "mdi-broom"
-    plugin_version = "1.18.0"
+    plugin_version = "1.18.1"
     plugin_label = "媒体整理"
     plugin_author = "zhuzhug"
     plugin_config_prefix = "mediagarbagecleaner_"
@@ -85,6 +85,7 @@ class MediaGarbageCleaner(_PluginBase):
     _last_notice: Optional[Dict[str, Any]] = None  # 最近一次删除结果提示（页面顶部可见提示条）
     _category_filter: str = ""  # 分类视图筛选（空=显示全部；b/h/d/e/f/s/u/l/r/z/o/w 只显示该分类）
     _emby_filter: Dict[str, str] = {}  # Emby 细分筛选（emby_status / emby_type / emby_path）
+    _emby_search: str = ""  # Emby 已看/久不看关键词搜索（匹配标题/原始名/路径）
 
     def init_plugin(self, config: dict = None) -> None:
         """根据插件配置初始化运行状态。"""
@@ -145,6 +146,9 @@ class MediaGarbageCleaner(_PluginBase):
         self._emby_include_movie = bool(config.get("emby_include_movie", True))
         self._emby_include_tv = bool(config.get("emby_include_tv", True))
         self._emby_delete_item = bool(config.get("emby_delete_item", True))
+        # Emby 细分筛选与关键词搜索状态（持久化，重启后保留）
+        self._emby_filter = self.get_data("emby_filter") or {}
+        self._emby_search = str(self.get_data("emby_search") or "")
         # 路径保留关键词：路径任一层命中即永久豁免（扫描与删除都不再触碰）
         rk_raw = config.get("reserved_keywords") or ""
         if isinstance(rk_raw, str):
@@ -240,6 +244,7 @@ class MediaGarbageCleaner(_PluginBase):
             {"path": "/select_clear", "endpoint": self._select_clear, "methods": ["GET"], "summary": "清空所有选中", "auth": "bear"},
             {"path": "/filter_category", "endpoint": self._filter_category, "methods": ["GET"], "summary": "切换分类视图（只看某一类/恢复全部）", "auth": "bear"},
             {"path": "/filter_emby", "endpoint": self._filter_emby, "methods": ["GET"], "summary": "切换 Emby 筛选（已看/久不看/电影/剧集/路径）", "auth": "bear"},
+            {"path": "/search_emby", "endpoint": self._set_emby_search, "methods": ["GET"], "summary": "Emby 已看/久不看关键词搜索", "auth": "bear"},
             {"path": "/toggle_group", "endpoint": self._toggle_group, "methods": ["GET"], "summary": "整组勾选/取消", "auth": "bear"},
             {"path": "/select_category", "endpoint": self._select_category, "methods": ["GET"], "summary": "按分类全选/反选可见项目", "auth": "bear"},
             {"path": "/batch_delete_selected", "endpoint": self._batch_delete_selected, "methods": ["POST"], "summary": "删除已选中的项目", "auth": "bear"},
@@ -714,17 +719,21 @@ class MediaGarbageCleaner(_PluginBase):
 
     @staticmethod
     def _section_card(title: str, icon: str, color: str, count: int, rows: Optional[List[dict]],
-                      header_actions: Optional[List[dict]] = None, grid: bool = False) -> dict:
+                      header_actions: Optional[List[dict]] = None, grid: bool = False,
+                      title_suffix: Optional[dict] = None) -> dict:
         """带图标标题与计数 chip 的分类卡片。header_actions 为卡片标题右侧的紧凑按钮（如按分类全选/反选）。
 
         grid 为 True 时 rows 按 VRow/VCol 响应式网格渲染（每行多列），
         用于 Emby 观看联动等横排卡片布局，避免竖排列表浪费空间。
+        title_suffix 为紧跟在标题文字右侧的额外组件（如 Emby 搜索入口）。
         """
         header_content = [
             {"component": "VIcon", "props": {"icon": icon, "color": color, "class": "mr-2", "size": "small"}},
             {"component": "span", "text": title},
-            {"component": "VSpacer"},
         ]
+        if title_suffix:
+            header_content.append(title_suffix)
+        header_content.append({"component": "VSpacer"})
         if header_actions:
             header_content.extend(header_actions)
         header_content.append(
@@ -1305,7 +1314,8 @@ class MediaGarbageCleaner(_PluginBase):
             })
         return rows
 
-    def _emby_watched_rows(self, items, selected, toggle_api, delete_api, max_groups=100):
+    def _emby_watched_rows(self, items, selected, toggle_api, delete_api, max_groups=100,
+                           search_api: str = ""):
         """Emby 已看/久不看资源专用渲染：每条一个横排卡片（大封面 + 信息 + 操作）。
 
         卡片在网格中横排，一排可容纳多个；封面放大到约 84x118（海报比例），
@@ -1415,7 +1425,17 @@ class MediaGarbageCleaner(_PluginBase):
                 "events": {"click": {"api": delete_api, "method": "post",
                                      "params": {"type": "emby_watched", "path": path, "item_id": item_id, "title": title}}},
             }
-            action_row = {"component": "div", "props": {"class": "d-flex align-center mt-2"}, "content": [checkbox, {"component": "VSpacer"}, delete_btn]}
+            # 只看这条：点击标题把该条目标题设为关键词搜索（服务端过滤，
+            # 全选/删除都只作用于匹配结果，避免前端假筛选导致删错范围）
+            only_btn = {
+                "component": "VBtn",
+                "props": {"size": "x-small", "variant": "text", "color": "deep-purple", "density": "comfortable", "class": "px-1"},
+                "text": "只看这条",
+                "events": {"click": {"api": search_api, "method": "get",
+                                     "params": {"keyword": title}}},
+            }
+            action_row = {"component": "div", "props": {"class": "d-flex align-center mt-2"},
+                          "content": [checkbox, only_btn, {"component": "VSpacer"}, delete_btn]}
 
             # 主体：封面 + 信息列 + 操作行
             card_content = [
@@ -1806,7 +1826,46 @@ class MediaGarbageCleaner(_PluginBase):
             })
             rows = self._emby_watched_rows(
                 emby_filtered, selected, toggle_api, delete_api,
+                search_api=f"plugin/MediaGarbageCleaner/search_emby?token={api_token}",
             )
+            # 关键词搜索框：PageRender 的 JSON 渲染器只能绑定静态 events、无法读取
+            # 输入框内容（前端实现 v-bind 静态 props + v-on 静态 events）。
+            # 因此这里用原生 input + 内联脚本：输入停顿 600ms 或按回车/点搜索时，
+            # 调用 search_emby 写入关键词，再点击隐藏按钮触发页面数据刷新
+            # （只刷新插件页数据，不整页重载，弹窗保持打开）。
+            import html as _html_mod
+            _kw_val = _html_mod.escape(str(self._emby_search or ""), quote=True)
+            _search_api = f"plugin/MediaGarbageCleaner/search_emby?token={api_token}"
+            _go_js = ("var k=document.getElementById('mgc-emby-kw').value;"
+                      "fetch('" + _search_api + "&keyword='+encodeURIComponent(k))"
+                      ".then(function(){var b=document.getElementById('mgc-emby-go');if(b)b.click();});")
+            _input_js = ("var s=this;clearTimeout(window.__mgcT);"
+                         "window.__mgcT=setTimeout(function(){var k=s.value;"
+                         "fetch('" + _search_api + "&keyword='+encodeURIComponent(k))"
+                         ".then(function(){var b=document.getElementById('mgc-emby-go');if(b)b.click();});},600);")
+            _search_html = (
+                '<div style="display:flex;align-items:center;gap:6px;margin-left:12px;">'
+                '<input id="mgc-emby-kw" type="text" placeholder="搜索标题 / 路径" '
+                'value="' + _kw_val + '" '
+                'style="height:30px;padding:0 8px;border:1px solid rgba(128,128,128,.45);'
+                'border-radius:4px;font-size:13px;width:170px;background:transparent;color:inherit;outline:none;" '
+                'oninput="' + _input_js + '" '
+                'onkeydown="if(event.key===\'Enter\'){event.preventDefault();' + _go_js + '}">'
+                '<button type="button" onclick="' + _go_js + '" '
+                'style="height:30px;padding:0 12px;border-radius:4px;'
+                'border:1px solid rgba(128,128,128,.45);background:rgba(128,128,128,.12);'
+                'color:inherit;font-size:13px;cursor:pointer;">搜索</button></div>'
+            )
+            _search_box = {"component": "div", "html": _search_html}
+            # 隐藏按钮：被上面的脚本点击后走 refresh 接口，触发 PageRender 重载页面数据
+            _refresh_probe = {
+                "component": "VBtn",
+                "props": {"id": "mgc-emby-go", "style": "display:none", "size": "x-small"},
+                "text": "",
+                "events": {"click": {"api": refresh_api, "method": "get"}},
+            }
+            page.append(_search_box)
+            page.append(_refresh_probe)
             page.append(self._section_card("Emby已看/久不看（媒体服务器联动）", "mdi-eye-check-outline", "purple", len(emby_filtered), rows, header_actions=cat_sel("w"), grid=True))
 
         # 占位区：无垃圾时分两种情况，必须给用户明确反馈
@@ -4551,7 +4610,7 @@ class MediaGarbageCleaner(_PluginBase):
         return "/" + "/".join(dirs[:3])
 
     def _emby_match(self, item: Dict[str, Any]) -> bool:
-        """判断某条 Emby 资源是否满足当前 Emby 筛选条件（空条件视为全部）。"""
+        """判断某条 Emby 资源是否满足当前 Emby 筛选与关键词条件（空条件视为全部）。"""
         f = self._emby_filter or {}
         status = str(f.get("emby_status") or "")
         itype = str(f.get("emby_type") or "")
@@ -4563,6 +4622,12 @@ class MediaGarbageCleaner(_PluginBase):
         if path:
             p = str(item.get("path") or "")
             if not (p == path or p.startswith(path.rstrip("/") + "/")):
+                return False
+        # 关键词搜索：标题 / 路径任一包含即命中，支持空格分隔的多关键词（全部命中才算）
+        kw = str(self._emby_search or "").strip().lower()
+        if kw:
+            hay = (str(item.get("title") or "") + " " + str(item.get("path") or "")).lower()
+            if not all(part in hay for part in kw.split()):
                 return False
         return True
 
@@ -4581,9 +4646,10 @@ class MediaGarbageCleaner(_PluginBase):
         return out
 
     def _emby_filter_active(self) -> bool:
-        """判断当前是否存在任何 Emby 细分筛选。"""
+        """判断当前是否存在任何 Emby 细分筛选或关键词搜索。"""
         f = self._emby_filter or {}
-        return bool(f.get("emby_status") or f.get("emby_type") or f.get("emby_path"))
+        return bool(f.get("emby_status") or f.get("emby_type") or f.get("emby_path")
+                    or str(self._emby_search or "").strip())
 
     def _toggle_group(self, category: str = "", idxs: str = "") -> dict:
         """整组勾选/取消：按分类 + 逗号分隔的原始下标批量切换选中状态。
@@ -4614,6 +4680,18 @@ class MediaGarbageCleaner(_PluginBase):
             for k in keys:
                 self._selected[k] = cat
         return {"success": True, "selected": len(self._selected)}
+
+    def _set_emby_search(self, keyword: str = "") -> dict:
+        """设置 Emby 已看/久不看的关键词搜索（空关键词即清除搜索）。
+
+        搜索与细分筛选叠加生效，只改变「显示哪些」，不改动原始结果下标，
+        因此勾选与删除定位始终对得上。切换搜索会清空已选中项目，避免
+        删除到当前不可见的条目。
+        """
+        self._emby_search = str(keyword or "").strip()
+        self.save_data("emby_search", self._emby_search)
+        self._selected = {}
+        return {"success": True, "emby_search": self._emby_search}
 
     def _filter_emby(self, key: str = "", value: str = "") -> dict:
         """切换 Emby 筛选：status / type / path；再次点击同值即取消。
